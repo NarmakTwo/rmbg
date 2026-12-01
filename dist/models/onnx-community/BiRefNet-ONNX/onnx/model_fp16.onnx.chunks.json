@@ -1,0 +1,32 @@
+{
+  "fileName": "model_fp16.onnx",
+  "totalBytes": 520175713,
+  "chunkSize": 20971520,
+  "parts": [
+    "model_fp16.onnx.part000",
+    "model_fp16.onnx.part001",
+    "model_fp16.onnx.part002",
+    "model_fp16.onnx.part003",
+    "model_fp16.onnx.part004",
+    "model_fp16.onnx.part005",
+    "model_fp16.onnx.part006",
+    "model_fp16.onnx.part007",
+    "model_fp16.onnx.part008",
+    "model_fp16.onnx.part009",
+    "model_fp16.onnx.part010",
+    "model_fp16.onnx.part011",
+    "model_fp16.onnx.part012",
+    "model_fp16.onnx.part013",
+    "model_fp16.onnx.part014",
+    "model_fp16.onnx.part015",
+    "model_fp16.onnx.part016",
+    "model_fp16.onnx.part017",
+    "model_fp16.onnx.part018",
+    "model_fp16.onnx.part019",
+    "model_fp16.onnx.part020",
+    "model_fp16.onnx.part021",
+    "model_fp16.onnx.part022",
+    "model_fp16.onnx.part023",
+    "model_fp16.onnx.part024"
+  ]
+}

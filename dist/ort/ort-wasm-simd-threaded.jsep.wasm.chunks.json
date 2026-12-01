@@ -1,0 +1,9 @@
+{
+  "fileName": "ort-wasm-simd-threaded.jsep.wasm",
+  "totalBytes": 29520971,
+  "chunkSize": 20971520,
+  "parts": [
+    "ort-wasm-simd-threaded.jsep.wasm.part000",
+    "ort-wasm-simd-threaded.jsep.wasm.part001"
+  ]
+}

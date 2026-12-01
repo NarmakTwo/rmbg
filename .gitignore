@@ -1,0 +1,14 @@
+# Dependencies
+node_modules
+
+# Unsplit >25 MiB original binary assets (reconstructed in-browser from .partXXX chunks)
+.unsplit-originals/
+public/models/onnx-community/BiRefNet-ONNX/onnx/model.onnx
+public/models/onnx-community/BiRefNet-ONNX/onnx/model_fp16.onnx
+public/ort/ort-wasm-simd-threaded.jsep.wasm
+public/ort/ort-wasm-simd-threaded.asyncify.wasm
+dist/models/onnx-community/BiRefNet-ONNX/onnx/model.onnx
+dist/models/onnx-community/BiRefNet-ONNX/onnx/model_fp16.onnx
+dist/ort/ort-wasm-simd-threaded.jsep.wasm
+dist/ort/ort-wasm-simd-threaded.asyncify.wasm
+dist/assets/ort-wasm-simd-threaded*.wasm
