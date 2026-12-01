@@ -22,6 +22,7 @@ import {
 } from 'react-compare-slider';
 import type { BiRefNetState, SegmentationOutput } from '../lib/useBiRefNet';
 import type { ModelDtype } from '../lib/modelStorage';
+import { DotMatrixLoader } from './DotMatrixLoader';
 
 export interface StudioJob {
   id: string;
@@ -498,7 +499,7 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
             <div className="relative min-h-[460px] sm:min-h-[540px] flex items-center justify-center p-4 sm:p-6 rbg-checkerboard overflow-auto">
               {job.status === 'processing' && (
                 <div className="absolute inset-0 z-20 bg-white/90 backdrop-blur-xs flex flex-col items-center justify-center p-6 text-center space-y-4">
-                  <span className="loading loading-spinner loading-lg text-[#0d6efd]" />
+                  <DotMatrixLoader activity={modelState.activityGrid} />
                   <div className="w-72 space-y-2">
                     <div className="flex items-center justify-between text-sm font-bold text-[#2b3240]">
                       <span>{modelState.processingStage || 'Removing background...'}</span>

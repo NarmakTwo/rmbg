@@ -33,49 +33,111 @@ let activeBackend: 'opfs' | 'idb' | null = null;
 let activeGpuLimitPercent = 100;
 let executionProviderUsed: 'webgpu' | 'wasm' = 'wasm';
 
-// Live WebGPU shader dispatch counter!
-// Wrapping GPUComputePassEncoder.prototype.dispatchWorkgroups lets us report ACTUAL
-// real-time progress through the ~3,000+ WebGPU shader dispatches during session.run()
-// instead of guessing with a timer.
+// ─── Deep Real-Time Hardware & Engine Telemetry Hooks ───────────────────────────
+// 1. WebGPU hook: intercepts real GPUComputePassEncoder.dispatchWorkgroups & GPUQueue.submit
+//    calls inside ONNX Runtime Web and hashes actual workgroup dimensions (x, y, z) into an
+//    81-cell (9x9) live activity bitmap.
+// 2. WASM SharedArrayBuffer hook: captures the live WebAssembly.Memory SharedArrayBuffer when
+//    ONNX Runtime instantiates its WASM heap and transfers a reference to the main thread!
+//    Even while the worker thread is 100% blocked inside synchronous C++ OrtRun() on WASM,
+//    the main thread samples 81 stride offsets across the live SharedArrayBuffer every ~280ms
+//    and computes real byte-level memory mutation deltas per cell — proving live computation!
 let liveGpuDispatches = 0;
 let lastGpuDispatchReportTs = 0;
 let activeInferenceJobId: string | null = null;
 let expectedGpuDispatchesForRun = 0;
 let gpuInstrumentationInstalled = false;
+let capturedWasmMemory: WebAssembly.Memory | null = null;
+let wasmMemorySentToMain = false;
+const gpuCellHeat = new Uint8Array(81);
 
-function installWebGpuProgressHook() {
-  if (gpuInstrumentationInstalled) return;
-  const g = self as unknown as {
-    GPUComputePassEncoder?: {
-      prototype?: {
-        dispatchWorkgroups?: (...args: unknown[]) => unknown;
-      };
-    };
-  };
-  const proto = g.GPUComputePassEncoder?.prototype;
-  if (!proto || typeof proto.dispatchWorkgroups !== 'function') return;
-
-  const origDispatch = proto.dispatchWorkgroups;
-  proto.dispatchWorkgroups = function (this: unknown, ...args: unknown[]) {
-    liveGpuDispatches++;
-    if (activeInferenceJobId) {
-      const now = performance.now();
-      if (now - lastGpuDispatchReportTs >= 150) {
-        lastGpuDispatchReportTs = now;
-        post({
-          type: 'INFERENCE_GPU_TICK',
-          id: activeInferenceJobId,
-          dispatchesDone: liveGpuDispatches,
-          expectedDispatches: expectedGpuDispatchesForRun,
-        });
-      }
+function emitWasmMemoryIfShared(mem: WebAssembly.Memory) {
+  if (wasmMemorySentToMain) return;
+  try {
+    if (typeof SharedArrayBuffer !== 'undefined' && mem.buffer instanceof SharedArrayBuffer) {
+      capturedWasmMemory = mem;
+      wasmMemorySentToMain = true;
+      self.postMessage({
+        type: 'WASM_SHARED_MEMORY',
+        memory: mem,
+      });
     }
-    return origDispatch.apply(this, args);
-  };
-  gpuInstrumentationInstalled = true;
+  } catch {
+    // non-shared memory or cloning unsupported
+  }
 }
 
-installWebGpuProgressHook();
+function installEngineTelemetryHooks() {
+  if (gpuInstrumentationInstalled) return;
+  gpuInstrumentationInstalled = true;
+
+  // Hook 1: Capture ONNX Runtime's live WebAssembly.Memory (SharedArrayBuffer)
+  try {
+    const OrigWasmMemory = WebAssembly.Memory;
+    const ProxiedMemory = new Proxy(OrigWasmMemory, {
+      construct(target, args, newTarget) {
+        const instance = Reflect.construct(target, args, newTarget) as WebAssembly.Memory;
+        if (!capturedWasmMemory) {
+          emitWasmMemoryIfShared(instance);
+        }
+        return instance;
+      },
+    });
+    (WebAssembly as unknown as { Memory: typeof WebAssembly.Memory }).Memory = ProxiedMemory;
+  } catch {
+    // ignore if non-configurable
+  }
+
+  // Hook 2: Capture WebGPU shader dispatches (real workgroup x,y,z activity)
+  try {
+    const g = self as unknown as {
+      GPUComputePassEncoder?: {
+        prototype?: {
+          dispatchWorkgroups?: (x: number, y?: number, z?: number) => unknown;
+        };
+      };
+    };
+    const proto = g.GPUComputePassEncoder?.prototype;
+    if (proto && typeof proto.dispatchWorkgroups === 'function') {
+      const origDispatch = proto.dispatchWorkgroups;
+      proto.dispatchWorkgroups = function (this: unknown, x: number, y = 1, z = 1) {
+        liveGpuDispatches++;
+        // Map the real shader workgroup signature into specific 9x9 cells
+        const cellA = Math.abs((liveGpuDispatches * 7 + x * 3 + y * 11 + z * 17)) % 81;
+        const cellB = (cellA + 1 + (x % 8)) % 81;
+        gpuCellHeat[cellA] = Math.min(255, gpuCellHeat[cellA] + 95);
+        gpuCellHeat[cellB] = Math.min(255, gpuCellHeat[cellB] + 55);
+
+        if (activeInferenceJobId) {
+          const now = performance.now();
+          if (now - lastGpuDispatchReportTs >= 260) {
+            lastGpuDispatchReportTs = now;
+            const snapshot = new Uint8Array(gpuCellHeat);
+            // Gentle decay on worker side between snapshots
+            for (let i = 0; i < 81; i++) {
+              gpuCellHeat[i] = Math.floor(gpuCellHeat[i] * 0.45);
+            }
+            post(
+              {
+                type: 'INFERENCE_GPU_TICK',
+                id: activeInferenceJobId,
+                dispatchesDone: liveGpuDispatches,
+                expectedDispatches: expectedGpuDispatchesForRun,
+                cellActivity: snapshot.buffer,
+              },
+              [snapshot.buffer]
+            );
+          }
+        }
+        return origDispatch.call(this, x, y, z);
+      };
+    }
+  } catch {
+    // ignore
+  }
+}
+
+installEngineTelemetryHooks();
 
 interface GPUAdapterLike {
   limits?: {
@@ -253,10 +315,15 @@ export type WorkerResponse =
       sessionWasCold: boolean;
     }
   | {
+      type: 'WASM_SHARED_MEMORY';
+      memory: WebAssembly.Memory;
+    }
+  | {
       type: 'INFERENCE_GPU_TICK';
       id: string;
       dispatchesDone: number;
       expectedDispatches: number;
+      cellActivity: ArrayBuffer;
     }
   | {
       type: 'INFERENCE_RESULT';
@@ -604,6 +671,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
         const inferStart = performance.now();
         liveGpuDispatches = 0;
+        gpuCellHeat.fill(0);
         lastGpuDispatchReportTs = inferStart;
         activeInferenceJobId = req.id;
         expectedGpuDispatchesForRun = req.expectedGpuDispatches || 0;

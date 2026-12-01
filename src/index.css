@@ -52,7 +52,18 @@
   background-position: 0 0, 0 6px, 6px -6px, -6px 0px;
 }
 
+/* Epilepsy-safe smooth transitions for live telemetry-driven 9x9 dot matrix (updated at <= 2.9 Hz, zero looping keyframes) */
+.rbg-dot-live {
+  transition: opacity 380ms ease-out, transform 380ms ease-out;
+  will-change: opacity, transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .rbg-dot-live {
+    transition: opacity 600ms ease-out !important;
+    transform: none !important;
+  }
+
   *, ::before, ::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;

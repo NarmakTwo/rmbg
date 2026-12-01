@@ -19,6 +19,7 @@ export interface BiRefNetState {
   processingPercent: number;
   etaLabel: string;
   elapsedSeconds: number;
+  activityGrid: number[]; // 81 real-activity intensities in [0, 1] for the 9x9 dot matrix
   error: string | null;
 }
 
@@ -126,6 +127,7 @@ export function useBiRefNet() {
     processingPercent: 0,
     etaLabel: '',
     elapsedSeconds: 0,
+    activityGrid: new Array(81).fill(0),
     error: null,
   });
 
@@ -133,6 +135,11 @@ export function useBiRefNet() {
   const phaseStartRef = useRef<number>(0);
   const downloadStartRef = useRef<number | null>(null);
   const downloadSpeedBpsRef = useRef<number | null>(null);
+  const sharedWasmMemoryRef = useRef<WebAssembly.Memory | null>(null);
+  const prevWasmHashesRef = useRef<Uint32Array>(new Uint32Array(81));
+  const lastWasmByteLenRef = useRef<number>(0);
+  const liveActivityGridRef = useRef<Float32Array>(new Float32Array(81));
+  const lastDownloadLoadedRef = useRef<number>(0);
   const gpuProgressRef = useRef<{
     dispatchesDone: number;
     expectedDispatches: number;
@@ -189,8 +196,19 @@ export function useBiRefNet() {
           if (dlElapsed > 0.35 && msg.progress.loadedBytes > 0) {
             downloadSpeedBpsRef.current = msg.progress.loadedBytes / dlElapsed;
           }
+          // Drive real 9x9 cells from actual downloaded byte offsets
+          if (msg.progress.loadedBytes > lastDownloadLoadedRef.current && msg.progress.totalBytes > 0) {
+            const frac = msg.progress.loadedBytes / msg.progress.totalBytes;
+            const headCell = Math.min(80, Math.floor(frac * 81));
+            const grid = liveActivityGridRef.current;
+            for (let i = 0; i <= headCell; i++) {
+              grid[i] = i === headCell ? 1 : Math.max(grid[i], 0.55);
+            }
+            lastDownloadLoadedRef.current = msg.progress.loadedBytes;
+          }
         } else if (msg.progress.stage === 'ready' || msg.progress.stage === 'error') {
           downloadStartRef.current = null;
+          lastDownloadLoadedRef.current = 0;
         }
 
         setState((prev) => ({
@@ -242,6 +260,10 @@ export function useBiRefNet() {
           processingStage: msg.stage,
           ep: msg.ep,
         }));
+      } else if (msg.type === 'WASM_SHARED_MEMORY') {
+        sharedWasmMemoryRef.current = msg.memory;
+        prevWasmHashesRef.current.fill(0);
+        lastWasmByteLenRef.current = 0;
       } else if (msg.type === 'INFERENCE_GPU_TICK') {
         gpuProgressRef.current = {
           dispatchesDone: msg.dispatchesDone,
@@ -251,6 +273,14 @@ export function useBiRefNet() {
           ),
           lastTickTs: performance.now(),
         };
+        const incoming = new Uint8Array(msg.cellActivity);
+        const grid = liveActivityGridRef.current;
+        for (let i = 0; i < 81; i++) {
+          const v = incoming[i] / 255;
+          if (v > grid[i]) {
+            grid[i] = Math.min(1, v);
+          }
+        }
       } else if (msg.type === 'INFERENCE_RESULT') {
         saveTimingSample(
           msg.dtypeUsed,
@@ -441,14 +471,64 @@ export function useBiRefNet() {
 
         const nextPct = Math.min(99, Math.max(prev.processingPercent, targetPct));
 
+        // Sample the live SharedArrayBuffer WebAssembly heap directly from the main thread!
+        // Because ORT's WASM engine mutates tensors in-place inside SharedArrayBuffer,
+        // each of the 81 cells hashes 16 uint32 words in its 1/81st slice of the live heap.
+        // Only cells whose memory slice ACTUALLY CHANGED light up — if the engine ever truly
+        // freezes, the grid decays and stops moving!
+        const grid = liveActivityGridRef.current;
+        for (let i = 0; i < 81; i++) {
+          grid[i] = grid[i] * 0.72;
+        }
+
+        const wasmMem = sharedWasmMemoryRef.current;
+        if (wasmMem && wasmMem.buffer && wasmMem.buffer.byteLength >= 65536) {
+          try {
+            const buf = wasmMem.buffer;
+            const byteLen = buf.byteLength;
+            const heapGrew = byteLen !== lastWasmByteLenRef.current;
+            lastWasmByteLenRef.current = byteLen;
+
+            const u32 = new Uint32Array(buf);
+            const totalWords = u32.length;
+            const sliceWords = Math.max(16, Math.floor(totalWords / 81));
+            const prevHashes = prevWasmHashesRef.current;
+
+            for (let cell = 0; cell < 81; cell++) {
+              const base = cell * sliceWords;
+              const stride = Math.max(1, Math.floor(sliceWords / 16));
+              let h = 2166136261 >>> 0;
+              for (let s = 0; s < 16; s++) {
+                const idx = base + s * stride;
+                if (idx < totalWords) {
+                  h ^= u32[idx];
+                  h = Math.imul(h, 16777619) >>> 0;
+                }
+              }
+              if (h !== prevHashes[cell]) {
+                // Real memory mutation detected in this slice of the WASM heap!
+                const diffBits = (h ^ prevHashes[cell]) >>> 0;
+                const intensity = 0.55 + ((diffBits & 0xff) / 255) * 0.45;
+                grid[cell] = Math.min(1, Math.max(grid[cell], intensity));
+                prevHashes[cell] = h;
+              } else if (heapGrew && cell >= 72) {
+                grid[cell] = Math.max(grid[cell], 0.65);
+              }
+            }
+          } catch {
+            // Detached or resizing buffer; skip this sample cleanly
+          }
+        }
+
         return {
           ...prev,
           processingPercent: nextPct,
           etaLabel,
           elapsedSeconds: Number(totalElapsedSec.toFixed(1)),
+          activityGrid: Array.from(grid),
         };
       });
-    }, 200);
+    }, 340);
 
     return () => window.clearInterval(interval);
   }, [state.isProcessing]);
@@ -551,6 +631,10 @@ export function useBiRefNet() {
         ? formatRemaining((sessionWasCold ? calibrated.initSec : 0) + calibrated.inferSec)
         : 'First run (calibrating speed)...';
 
+      liveActivityGridRef.current.fill(0);
+      prevWasmHashesRef.current.fill(0);
+      lastDownloadLoadedRef.current = 0;
+
       setState((prev) => ({
         ...prev,
         isProcessing: true,
@@ -559,6 +643,7 @@ export function useBiRefNet() {
         processingPercent: 1,
         etaLabel: initialEtaLabel,
         elapsedSeconds: 0,
+        activityGrid: new Array(81).fill(0),
         error: null,
       }));
 
