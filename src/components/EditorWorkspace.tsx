@@ -14,12 +14,14 @@ import {
   SplitSquareHorizontal,
   Check,
   Upload,
+  RefreshCw,
 } from 'lucide-react';
 import {
   ReactCompareSlider,
   ReactCompareSliderImage,
 } from 'react-compare-slider';
 import type { BiRefNetState, SegmentationOutput } from '../lib/useBiRefNet';
+import type { ModelDtype } from '../lib/modelStorage';
 
 export interface StudioJob {
   id: string;
@@ -35,8 +37,10 @@ export interface StudioJob {
 interface EditorWorkspaceProps {
   job: StudioJob;
   modelState: BiRefNetState;
+  gpuLimitPercent: number;
+  onChangeGpuLimit: (percent: number) => void;
   onAddNewFile: (file: File) => void;
-  onRetryJob: () => void;
+  onRetryJob: (dtypeOverride?: ModelDtype) => void;
 }
 
 const SOLID_COLORS = [
@@ -82,6 +86,8 @@ const PHOTO_BACKDROPS = [
 export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
   job,
   modelState,
+  gpuLimitPercent,
+  onChangeGpuLimit,
   onAddNewFile,
   onRetryJob,
 }) => {
@@ -521,7 +527,7 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
                   <p className="text-xs text-[#545f71]">{job.errorMessage}</p>
                   <button
                     type="button"
-                    onClick={onRetryJob}
+                    onClick={() => onRetryJob()}
                     className="btn btn-sm rbg-pill bg-[#0d6efd] text-white border-none"
                   >
                     Try Again
@@ -872,6 +878,41 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
                   {previewW} × {previewH} px
                 </div>
               </div>
+
+              {/* Post-completion model switch + GPU usage limit slider */}
+              {job.status === 'done' && job.segmentation && (
+                <div className="pt-4 border-t border-[#e2e6ec] space-y-3.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onRetryJob(job.segmentation?.dtypeUsed === 'lite512' ? 'fp16' : 'lite512')
+                    }
+                    className="btn btn-sm w-full h-9 rbg-pill bg-white hover:bg-[#f5f6f8] border border-[#e2e6ec] text-[#2b3240] font-semibold text-xs gap-1.5"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5 text-[#0d6efd]" />
+                    Retry with {job.segmentation.dtypeUsed === 'lite512' ? 'Normal' : 'Light'} Model
+                  </button>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs font-semibold text-[#545f71]">
+                      <label htmlFor="gpu-limit-slider">GPU Usage Limit</label>
+                      <span className="tabular-nums font-bold text-[#2b3240]">
+                        {gpuLimitPercent}%
+                      </span>
+                    </div>
+                    <input
+                      id="gpu-limit-slider"
+                      type="range"
+                      min={0}
+                      max={100}
+                      step={5}
+                      value={gpuLimitPercent}
+                      onChange={(e) => onChangeGpuLimit(Number(e.target.value))}
+                      className="range range-primary range-xs"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
         </div>

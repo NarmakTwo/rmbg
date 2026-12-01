@@ -4,20 +4,43 @@ import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
 import { EditorWorkspace, type StudioJob } from './components/EditorWorkspace';
 import { useBiRefNet } from './lib/useBiRefNet';
+import type { ModelDtype } from './lib/modelStorage';
 import { registerOfflineServiceWorker } from './lib/registerSw';
 
 export function App() {
   const { state: modelState, segmentImage } = useBiRefNet();
 
   const [activeJob, setActiveJob] = useState<StudioJob | null>(null);
+  const [gpuLimitPercent, setGpuLimitPercent] = useState<number>(() => {
+    try {
+      const saved = window.localStorage.getItem('removebg_gpu_limit');
+      if (saved !== null) {
+        const parsed = Number(saved);
+        if (!Number.isNaN(parsed) && parsed >= 0 && parsed <= 100) return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return 100;
+  });
   const hiddenFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleChangeGpuLimit = useCallback((pct: number) => {
+    setGpuLimitPercent(pct);
+    try {
+      window.localStorage.setItem('removebg_gpu_limit', String(pct));
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     registerOfflineServiceWorker();
   }, []);
 
   const processLoadedImage = useCallback(
-    async (objectUrl: string, fileName: string) => {
+    async (objectUrl: string, fileName: string, dtypeOverride?: ModelDtype, gpuLimitOverride?: number) => {
+      const effectiveGpuLimit = gpuLimitOverride ?? gpuLimitPercent;
       const img = new Image();
       img.crossOrigin = 'anonymous';
 
@@ -36,7 +59,10 @@ export function App() {
         });
 
         try {
-          const result = await segmentImage(img);
+          const result = await segmentImage(img, {
+            dtype: dtypeOverride,
+            gpuLimitPercent: effectiveGpuLimit,
+          });
           setActiveJob((prev) =>
             prev && prev.id === jobId
               ? {
@@ -74,7 +100,7 @@ export function App() {
 
       img.src = objectUrl;
     },
-    [segmentImage]
+    [segmentImage, gpuLimitPercent]
   );
 
   const handleSelectFile = useCallback(
@@ -136,8 +162,12 @@ export function App() {
           <EditorWorkspace
             job={activeJob}
             modelState={modelState}
+            gpuLimitPercent={gpuLimitPercent}
+            onChangeGpuLimit={handleChangeGpuLimit}
             onAddNewFile={handleSelectFile}
-            onRetryJob={() => processLoadedImage(activeJob.originalUrl, activeJob.name)}
+            onRetryJob={(dtypeOverride) =>
+              processLoadedImage(activeJob.originalUrl, activeJob.name, dtypeOverride, gpuLimitPercent)
+            }
           />
         ) : (
           <HeroSection

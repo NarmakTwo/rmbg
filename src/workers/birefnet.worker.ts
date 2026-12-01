@@ -30,6 +30,7 @@ let ortWasmInitialized = false;
 let activeSession: ort.InferenceSession | null = null;
 let activeDtype: ModelDtype | null = null;
 let activeBackend: 'opfs' | 'idb' | null = null;
+let activeGpuLimitPercent = 100;
 let executionProviderUsed: 'webgpu' | 'wasm' = 'wasm';
 
 interface GPUAdapterLike {
@@ -160,6 +161,7 @@ export type WorkerRequest =
       type: 'RUN_INFERENCE';
       id: string;
       dtype?: ModelDtype;
+      gpuLimitPercent?: number;
       rgbaBuffer: ArrayBuffer;
       width: number;
       height: number;
@@ -202,6 +204,7 @@ export type WorkerResponse =
       durationMs: number;
       backend: 'opfs' | 'idb';
       ep: 'webgpu' | 'wasm';
+      dtypeUsed: ModelDtype;
     }
   | {
       type: 'ERROR';
@@ -220,9 +223,18 @@ function post(msg: WorkerResponse, transfer?: Transferable[]) {
 async function createSessionForDtype(
   dtype: ModelDtype,
   profile: DeviceProfile,
+  gpuLimitPercent: number,
+  explicitUserChoice: boolean,
   onProgress?: (progress: DownloadProgress) => void
 ): Promise<{ session: ort.InferenceSession; backend: 'opfs' | 'idb'; sizeBytes: number; dtype: ModelDtype }> {
-  if (activeSession && activeDtype === dtype && activeBackend) {
+  const clampedLimit = Math.max(0, Math.min(100, Math.round(gpuLimitPercent)));
+  const needsRebuild =
+    !activeSession ||
+    activeDtype !== dtype ||
+    !activeBackend ||
+    activeGpuLimitPercent !== clampedLimit;
+
+  if (!needsRebuild && activeSession && activeBackend) {
     const status = await checkModelStatus(dtype);
     return {
       session: activeSession,
@@ -241,6 +253,18 @@ async function createSessionForDtype(
     activeSession = null;
   }
 
+  // Scale threads and WebGPU power preference according to the user's GPU/compute limit slider (0–100%)
+  const maxThreads = Math.max(1, Math.min(4, self.navigator?.hardwareConcurrency || 2));
+  const scaledThreads =
+    clampedLimit <= 25
+      ? 1
+      : Math.max(1, Math.min(profile.wasmThreads, Math.ceil((maxThreads * clampedLimit) / 100)));
+
+  ort.env.wasm.numThreads = scaledThreads;
+  if (ort.env.webgpu) {
+    ort.env.webgpu.powerPreference = clampedLimit >= 75 ? 'high-performance' : 'low-power';
+  }
+
   await ensureOrtRuntimeReady();
   const { buffer, backend, sizeBytes } = await ensureModelDownloaded(dtype, onProgress, true);
   if (!buffer) {
@@ -248,10 +272,10 @@ async function createSessionForDtype(
   }
 
   const baseSessionOpts = {
-    graphOptimizationLevel: profile.tier === 'high' ? ('all' as const) : ('basic' as const),
+    graphOptimizationLevel: clampedLimit >= 75 && profile.tier === 'high' ? ('all' as const) : ('basic' as const),
     enableCpuMemArena: false,
     enableMemPattern: false,
-    intraOpNumThreads: profile.wasmThreads,
+    intraOpNumThreads: scaledThreads,
     interOpNumThreads: 1,
     extra: {
       session: {
@@ -267,11 +291,16 @@ async function createSessionForDtype(
 
   let session: ort.InferenceSession | null = null;
 
-  // Only run WebGPU when the adapter is a capable high-tier GPU (with shader-f16).
-  // Integrated Intel UHD/Iris GPUs (e.g. Chromebook Plus CX34) produce silent NaN/all-zero
-  // fp16 outputs on WebGPU for BiRefNet_lite's GatherND/ScatterND ops, causing a blank
-  // transparent cutout! Running lite512 on throttled WASM takes ~5s and is 100% bit-accurate.
-  if (profile.hasWebGpu && profile.gpuCanRunFull1024 && dtype === 'fp16') {
+  // Use WebGPU for full fp16 when GPU limit > 0% and WebGPU is available
+  // (either auto-detected high-tier GPU, or explicitly requested by the user via "Retry with Normal Model").
+  // Keep lite512 on exact WASM CPU so integrated Intel WebGPU drivers never output silent NaN/blank masks.
+  const allowWebGpu =
+    clampedLimit > 0 &&
+    profile.hasWebGpu &&
+    dtype === 'fp16' &&
+    (profile.gpuCanRunFull1024 || explicitUserChoice);
+
+  if (allowWebGpu) {
     try {
       session = await ort.InferenceSession.create(buffer, {
         ...baseSessionOpts,
@@ -284,9 +313,9 @@ async function createSessionForDtype(
   }
 
   if (!session) {
-    // Full 1024x1024 fp16 overflows 32-bit WASM heap -> auto-downgrade to lite512 for WASM!
+    // Full 1024x1024 fp16 overflows the 32-bit WASM heap -> auto-downgrade to lite512 for WASM!
     if (dtype === 'fp16') {
-      return createSessionForDtype('lite512', profile, onProgress);
+      return createSessionForDtype('lite512', profile, clampedLimit, false, onProgress);
     }
 
     session = await ort.InferenceSession.create(buffer, {
@@ -299,6 +328,7 @@ async function createSessionForDtype(
   activeSession = session;
   activeDtype = dtype;
   activeBackend = backend;
+  activeGpuLimitPercent = clampedLimit;
 
   return { session, backend, sizeBytes, dtype };
 }
@@ -419,6 +449,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
 
     if (req.type === 'RUN_INFERENCE') {
       const t0 = performance.now();
+      const gpuLimitPercent = typeof req.gpuLimitPercent === 'number' ? req.gpuLimitPercent : 100;
+      const explicitUserChoice = Boolean(req.dtype);
+      // If user sets GPU limit to 0%, force lite512 (WASM CPU-only)
+      const requestedDtype: ModelDtype =
+        gpuLimitPercent === 0 ? 'lite512' : targetDtype;
 
       post({
         type: 'INFERENCE_STAGE',
@@ -427,10 +462,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         percent: 8,
       });
 
-      const runWithDtype = async (dtypeToRun: ModelDtype) => {
+      const runWithDtype = async (dtypeToRun: ModelDtype, isExplicit: boolean) => {
         const { session, backend, dtype: resolvedDtype } = await createSessionForDtype(
           dtypeToRun,
           profile,
+          gpuLimitPercent,
+          isExplicit,
           (progress) => {
             post({ type: 'DOWNLOAD_PROGRESS', progress });
           }
@@ -459,6 +496,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const inputName = session.inputNames[0] || 'input_image';
         const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
         const results = await session.run(feeds);
+
+        // Duty-cycle pacing when the user limits GPU/compute usage below 100%
+        if (gpuLimitPercent < 100 && gpuLimitPercent > 0) {
+          const paceDelayMs = Math.round(((100 - gpuLimitPercent) / 100) * 600);
+          await new Promise((r) => setTimeout(r, paceDelayMs));
+        }
 
         post({
           type: 'INFERENCE_STAGE',
@@ -492,13 +535,9 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           }
         }
 
-        // Release intermediate tensors promptly
         inputTensor.dispose?.();
         outputTensor.dispose?.();
 
-        // Guard against silent WebGPU fp16 driver bugs (NaN overflow or all-zero output).
-        // If WebGPU produced a corrupted/blank mask (< 0.2% visible pixels or > 5% NaNs),
-        // throw so the caller automatically falls back to exact WASM CPU inference!
         if (
           executionProviderUsed === 'webgpu' &&
           (validFiniteCount < pixelCount * 0.95 || maxAlpha < 30 || opaqueCount < pixelCount * 0.002)
@@ -506,16 +545,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           throw new Error('WebGPU produced blank/corrupted fp16 mask; retrying on WASM');
         }
 
-        return { alphaMask, inputSize, backend };
+        return { alphaMask, inputSize, backend, dtypeUsed: resolvedDtype };
       };
 
-      let output: { alphaMask: Uint8Array; inputSize: number; backend: 'opfs' | 'idb' };
+      let output: { alphaMask: Uint8Array; inputSize: number; backend: 'opfs' | 'idb'; dtypeUsed: ModelDtype };
       try {
-        output = await runWithDtype(targetDtype);
+        output = await runWithDtype(requestedDtype, explicitUserChoice);
       } catch (firstErr) {
-        // Auto-fallback: if full 1024x1024 fp16 fails (GPU OOM / device lost / bad_alloc),
-        // automatically downgrade to lite512 and retry seamlessly!
-        if (targetDtype !== 'lite512') {
+        if (requestedDtype !== 'lite512') {
           if (activeSession) {
             try {
               await activeSession.release();
@@ -527,10 +564,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           profile.tier = 'low';
           profile.preferredDtype = 'lite512';
           profile.gpuCanRunFull1024 = false;
-          output = await runWithDtype('lite512');
+          output = await runWithDtype('lite512', false);
         } else if (executionProviderUsed === 'webgpu') {
-          // If WebGPU failed even on lite512 (e.g. broken Chromebook GPU driver),
-          // automatically fall back to throttled WASM CPU execution!
           if (activeSession) {
             try {
               await activeSession.release();
@@ -540,7 +575,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
             activeSession = null;
           }
           profile.hasWebGpu = false;
-          output = await runWithDtype('lite512');
+          output = await runWithDtype('lite512', false);
         } else {
           throw firstErr;
         }
@@ -558,6 +593,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           durationMs,
           backend: output.backend,
           ep: executionProviderUsed,
+          dtypeUsed: output.dtypeUsed,
         },
         [output.alphaMask.buffer as ArrayBuffer]
       );

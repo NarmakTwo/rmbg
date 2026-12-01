@@ -27,6 +27,7 @@ export interface SegmentationOutput {
   durationMs: number;
   backend: 'opfs' | 'idb';
   ep: 'webgpu' | 'wasm';
+  dtypeUsed: ModelDtype;
 }
 
 export function useBiRefNet() {
@@ -142,6 +143,7 @@ export function useBiRefNet() {
         lastDurationMsRef.current = msg.durationMs;
         setState((prev) => ({
           ...prev,
+          dtype: msg.dtypeUsed,
           cached: true,
           backend: msg.backend,
           sessionLoaded: true,
@@ -164,6 +166,7 @@ export function useBiRefNet() {
             durationMs: msg.durationMs,
             backend: msg.backend,
             ep: msg.ep,
+            dtypeUsed: msg.dtypeUsed,
           });
         }
       } else if (msg.type === 'ERROR') {
@@ -278,7 +281,10 @@ export function useBiRefNet() {
   }, []);
 
   const segmentImage = useCallback(
-    async (imageElement: HTMLImageElement, dtypeOverride?: ModelDtype): Promise<SegmentationOutput> => {
+    async (
+      imageElement: HTMLImageElement,
+      options?: { dtype?: ModelDtype; gpuLimitPercent?: number }
+    ): Promise<SegmentationOutput> => {
       const worker = workerRef.current;
       if (!worker) {
         throw new Error('Inference worker is not initialized.');
@@ -328,7 +334,8 @@ export function useBiRefNet() {
         const req: WorkerRequest = {
           type: 'RUN_INFERENCE',
           id,
-          dtype: dtypeOverride,
+          dtype: options?.dtype,
+          gpuLimitPercent: options?.gpuLimitPercent,
           rgbaBuffer,
           width: sendW,
           height: sendH,
