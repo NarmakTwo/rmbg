@@ -267,10 +267,11 @@ async function createSessionForDtype(
 
   let session: ort.InferenceSession | null = null;
 
-  // On high-tier GPUs or lite512 with WebGPU, try WebGPU first.
-  // On ChromeOS / low-memory devices running lite512, try WebGPU only if available,
-  // and cleanly fall back to single/dual-threaded WASM if WebGPU fails or rejects.
-  if (profile.hasWebGpu && (dtype === 'lite512' || profile.gpuCanRunFull1024)) {
+  // Only run WebGPU when the adapter is a capable high-tier GPU (with shader-f16).
+  // Integrated Intel UHD/Iris GPUs (e.g. Chromebook Plus CX34) produce silent NaN/all-zero
+  // fp16 outputs on WebGPU for BiRefNet_lite's GatherND/ScatterND ops, causing a blank
+  // transparent cutout! Running lite512 on throttled WASM takes ~5s and is 100% bit-accurate.
+  if (profile.hasWebGpu && profile.gpuCanRunFull1024 && dtype === 'fp16') {
     try {
       session = await ort.InferenceSession.create(buffer, {
         ...baseSessionOpts,
@@ -473,19 +474,38 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         const pixelCount = inputSize * inputSize;
         const alphaMask = new Uint8Array(pixelCount);
 
+        let validFiniteCount = 0;
+        let opaqueCount = 0;
+        let maxAlpha = 0;
+
         for (let i = 0; i < pixelCount; i++) {
           const val = Number(rawData[i]);
-          const sig = 1 / (1 + Math.exp(-val));
-          alphaMask[i] = Math.max(0, Math.min(255, Math.round(sig * 255)));
+          if (Number.isFinite(val)) {
+            validFiniteCount++;
+            const sig = 1 / (1 + Math.exp(-val));
+            const a = Math.max(0, Math.min(255, Math.round(sig * 255)));
+            alphaMask[i] = a;
+            if (a > maxAlpha) maxAlpha = a;
+            if (a > 24) opaqueCount++;
+          } else {
+            alphaMask[i] = 0;
+          }
         }
 
         // Release intermediate tensors promptly
         inputTensor.dispose?.();
         outputTensor.dispose?.();
 
-        // On low-tier laptops, release the session after inference if RAM is tight?
-        // Actually keeping lite512 (~94MB) warm makes the 2nd image fast, while releasing
-        // fp16 on fallback prevents lingering memory pressure.
+        // Guard against silent WebGPU fp16 driver bugs (NaN overflow or all-zero output).
+        // If WebGPU produced a corrupted/blank mask (< 0.2% visible pixels or > 5% NaNs),
+        // throw so the caller automatically falls back to exact WASM CPU inference!
+        if (
+          executionProviderUsed === 'webgpu' &&
+          (validFiniteCount < pixelCount * 0.95 || maxAlpha < 30 || opaqueCount < pixelCount * 0.002)
+        ) {
+          throw new Error('WebGPU produced blank/corrupted fp16 mask; retrying on WASM');
+        }
+
         return { alphaMask, inputSize, backend };
       };
 
