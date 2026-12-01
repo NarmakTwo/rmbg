@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
+import { FaGithub } from 'react-icons/fa';
 import { Navbar } from './components/Navbar';
 import { HeroSection } from './components/HeroSection';
 import { EditorWorkspace, type StudioJob } from './components/EditorWorkspace';
@@ -145,6 +146,17 @@ export function App() {
           />
         )}
       </main>
+
+      <a
+        href="https://github.com/NarmakTwo/rmbg"
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label="GitHub repository"
+        title="View on GitHub"
+        className="fixed bottom-4 right-4 z-30 flex items-center justify-center w-10 h-10 rbg-pill bg-white border border-[#e2e6ec] text-[#545f71] hover:text-[#2b3240] hover:border-[#8692a6] shadow-xs transition-colors"
+      >
+        <FaGithub className="w-5 h-5" />
+      </a>
     </div>
   );
 }
