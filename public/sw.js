@@ -1,5 +1,5 @@
 /* eslint-disable no-restricted-globals */
-const CACHE_NAME = 'removebg-static-v3';
+const CACHE_NAME = 'removebg-static-v4';
 
 // Core static assets and ONNX Runtime Web JS/small WASM files to pre-cache so the site works offline
 const PRECACHE_URLS = [
@@ -9,6 +9,7 @@ const PRECACHE_URLS = [
   '/models/onnx-community/BiRefNet-ONNX/config.json',
   '/models/onnx-community/BiRefNet-ONNX/preprocessor_config.json',
   '/models/onnx-community/BiRefNet-ONNX/onnx/model_fp16.onnx.chunks.json',
+  '/models/onnx-community/BiRefNet-ONNX/onnx/model_lite_512_fp16.onnx.chunks.json',
   '/samples/hero-original.jpg',
   '/samples/hero-cutout.png',
   '/samples/person.jpg',

@@ -1,0 +1,12 @@
+{
+  "fileName": "model_lite_512_fp16.onnx",
+  "totalBytes": 98484532,
+  "chunkSize": 20971520,
+  "parts": [
+    "model_lite_512_fp16.onnx.part000",
+    "model_lite_512_fp16.onnx.part001",
+    "model_lite_512_fp16.onnx.part002",
+    "model_lite_512_fp16.onnx.part003",
+    "model_lite_512_fp16.onnx.part004"
+  ]
+}

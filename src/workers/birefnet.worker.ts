@@ -1,6 +1,7 @@
 /// <reference lib="webworker" />
 import * as ort from 'onnxruntime-web/all';
 import {
+  MODEL_META,
   ensureModelDownloaded,
   ensureOrtWasmBinary,
   checkModelStatus,
@@ -9,40 +10,156 @@ import {
   type DownloadProgress,
 } from '../lib/modelStorage';
 
-// Configure ONNX Runtime Web to load its JS glue from local /ort/ and receive
-// the reconstructed WASM binary via ort.env.wasm.wasmBinary (cached in OPFS/IDB).
 ort.env.wasm.wasmPaths = '/ort/';
-ort.env.wasm.numThreads = Math.min(4, self.navigator?.hardwareConcurrency || 2);
 ort.env.logLevel = 'error';
-if (ort.env.webgpu) {
-  ort.env.webgpu.powerPreference = 'high-performance';
-}
 
-let ortWasmInitialized = false;
-async function ensureOrtRuntimeReady() {
-  if (ortWasmInitialized) return;
-  const wasmBinary = await ensureOrtWasmBinary();
-  ort.env.wasm.wasmBinary = wasmBinary;
-  ortWasmInitialized = true;
-}
-
-const MODEL_INPUT_SIZE = 1024;
 const IMAGE_MEAN = [0.485, 0.456, 0.406];
 const IMAGE_STD = [0.229, 0.224, 0.225];
 
+interface DeviceProfile {
+  tier: 'high' | 'low';
+  preferredDtype: ModelDtype;
+  hasWebGpu: boolean;
+  gpuCanRunFull1024: boolean;
+  wasmThreads: number;
+  reason: string;
+}
+
+let cachedDeviceProfile: DeviceProfile | null = null;
+let ortWasmInitialized = false;
 let activeSession: ort.InferenceSession | null = null;
 let activeDtype: ModelDtype | null = null;
 let activeBackend: 'opfs' | 'idb' | null = null;
 let executionProviderUsed: 'webgpu' | 'wasm' = 'wasm';
 
+interface GPUAdapterLike {
+  limits?: {
+    maxBufferSize?: number;
+    maxStorageBufferBindingSize?: number;
+  };
+  features?: {
+    has(name: string): boolean;
+  };
+  isFallbackAdapter?: boolean;
+  info?: {
+    architecture?: string;
+    description?: string;
+    vendor?: string;
+    isFallbackAdapter?: boolean;
+  };
+}
+
+interface NavigatorGpuLike {
+  requestAdapter(opts?: { powerPreference?: string }): Promise<GPUAdapterLike | null>;
+}
+
+/**
+ * Inspects device memory, CPU cores, OS (ChromeOS / mobile), and real WebGPU adapter
+ * capabilities (integrated vs discrete GPU, maxBufferSize, maxStorageBufferBindingSize,
+ * shader-f16) so weak laptops like Chromebooks automatically run in low-memory mode
+ * (BiRefNet-lite 512, capped WASM threads, zero session pre-warm) instead of hanging.
+ */
+async function detectDeviceProfile(): Promise<DeviceProfile> {
+  if (cachedDeviceProfile) return cachedDeviceProfile;
+
+  const nav = self.navigator as Navigator & { deviceMemory?: number; gpu?: NavigatorGpuLike };
+  const ua = nav?.userAgent || '';
+  const cores = nav?.hardwareConcurrency || 2;
+  const deviceMemoryGb = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : 8;
+  const isChromeOS = /\bCrOS\b/i.test(ua);
+  const isMobile = /Android|iPhone|iPad|iPod/i.test(ua);
+
+  let hasWebGpu = false;
+  let gpuCanRunFull1024 = false;
+  let gpuDesc = '';
+
+  if (nav && 'gpu' in nav && nav.gpu) {
+    try {
+      const adapter = await nav.gpu.requestAdapter({ powerPreference: 'high-performance' });
+      if (adapter) {
+        hasWebGpu = true;
+        const limits = adapter.limits;
+        const maxBuf = limits?.maxBufferSize ?? 0;
+        const maxStorage = limits?.maxStorageBufferBindingSize ?? 0;
+        const hasF16 = adapter.features?.has('shader-f16') ?? false;
+        const info = adapter.info;
+        const isFallback = Boolean(info?.isFallbackAdapter || adapter.isFallbackAdapter);
+        gpuDesc = `${info?.vendor || ''} ${info?.architecture || ''} ${info?.description || ''}`.toLowerCase();
+
+        const isIntegratedOrSoftware =
+          isFallback ||
+          /swiftshader|llvmpipe|mesa|intel|uhd|iris|hd graphics|mali|adreno|powervr/i.test(gpuDesc);
+
+        // Full 1024x1024 BiRefNet needs ~1.8+ GB VRAM + high buffer limits + fast discrete/Apple GPU.
+        // Integrated Intel UHD/Iris GPUs (like Chromebook Plus CX34) share system RAM and hit
+        // GPU watchdog timeouts (TDR) or tab hangs on the 520 MB 1024x1024 graph.
+        gpuCanRunFull1024 =
+          !isChromeOS &&
+          !isMobile &&
+          !isIntegratedOrSoftware &&
+          deviceMemoryGb >= 8 &&
+          cores >= 8 &&
+          maxBuf >= 1024 * 1024 * 1024 &&
+          maxStorage >= 256 * 1024 * 1024 &&
+          hasF16;
+      }
+    } catch {
+      hasWebGpu = false;
+      gpuCanRunFull1024 = false;
+    }
+  }
+
+  const tier: 'high' | 'low' = gpuCanRunFull1024 ? 'high' : 'low';
+  const preferredDtype: ModelDtype = tier === 'high' ? 'fp16' : 'lite512';
+
+  // Auto-limit CPU threads on constrained laptops so the browser UI thread never starves.
+  // 1-2 threads on Chromebooks / <=8GB laptops keeps memory low and UI responsive.
+  const wasmThreads =
+    tier === 'high'
+      ? Math.min(4, Math.max(1, Math.floor(cores / 2)))
+      : isChromeOS || isMobile || deviceMemoryGb <= 4 || cores <= 4
+        ? 1
+        : 2;
+
+  ort.env.wasm.numThreads = wasmThreads;
+  if (ort.env.webgpu) {
+    ort.env.webgpu.powerPreference = tier === 'high' ? 'high-performance' : 'low-power';
+  }
+
+  const reason =
+    tier === 'high'
+      ? `high-tier (${cores} cores, ${deviceMemoryGb}GB RAM, WebGPU discrete)`
+      : `auto-limited (${isChromeOS ? 'ChromeOS, ' : ''}${cores} cores, ${deviceMemoryGb}GB RAM, ${hasWebGpu ? 'WebGPU iGPU/limited' : 'WASM'})`;
+
+  cachedDeviceProfile = {
+    tier,
+    preferredDtype,
+    hasWebGpu,
+    gpuCanRunFull1024,
+    wasmThreads,
+    reason,
+  };
+  return cachedDeviceProfile;
+}
+
+async function ensureOrtRuntimeReady() {
+  if (ortWasmInitialized) return;
+  const wasmBinary = await ensureOrtWasmBinary(true);
+  if (wasmBinary) {
+    ort.env.wasm.wasmBinary = wasmBinary;
+  }
+  ortWasmInitialized = true;
+}
+
 export type WorkerRequest =
-  | { type: 'CHECK_STATUS'; dtype: ModelDtype }
-  | { type: 'DOWNLOAD_MODEL'; dtype: ModelDtype }
+  | { type: 'CHECK_STATUS'; dtype?: ModelDtype }
+  | { type: 'PRECACHE_MODEL'; dtype?: ModelDtype }
+  | { type: 'DOWNLOAD_MODEL'; dtype?: ModelDtype }
   | { type: 'CLEAR_CACHE' }
   | {
       type: 'RUN_INFERENCE';
       id: string;
-      dtype: ModelDtype;
+      dtype?: ModelDtype;
       rgbaBuffer: ArrayBuffer;
       width: number;
       height: number;
@@ -79,7 +196,7 @@ export type WorkerResponse =
   | {
       type: 'INFERENCE_RESULT';
       id: string;
-      alphaMask: ArrayBuffer; // Uint8Array of length MODEL_INPUT_SIZE * MODEL_INPUT_SIZE
+      alphaMask: ArrayBuffer;
       maskWidth: number;
       maskHeight: number;
       durationMs: number;
@@ -100,16 +217,18 @@ function post(msg: WorkerResponse, transfer?: Transferable[]) {
   }
 }
 
-async function getOrCreateSession(
+async function createSessionForDtype(
   dtype: ModelDtype,
+  profile: DeviceProfile,
   onProgress?: (progress: DownloadProgress) => void
-): Promise<{ session: ort.InferenceSession; backend: 'opfs' | 'idb'; sizeBytes: number }> {
+): Promise<{ session: ort.InferenceSession; backend: 'opfs' | 'idb'; sizeBytes: number; dtype: ModelDtype }> {
   if (activeSession && activeDtype === dtype && activeBackend) {
     const status = await checkModelStatus(dtype);
     return {
       session: activeSession,
       backend: activeBackend,
       sizeBytes: status.sizeBytes || status.expectedBytes,
+      dtype,
     };
   }
 
@@ -122,38 +241,40 @@ async function getOrCreateSession(
     activeSession = null;
   }
 
-  const [{ buffer, backend }] = await Promise.all([
-    ensureModelDownloaded(dtype, onProgress),
-    ensureOrtRuntimeReady(),
-  ]);
-  const sizeBytes = buffer.byteLength;
+  await ensureOrtRuntimeReady();
+  const { buffer, backend, sizeBytes } = await ensureModelDownloaded(dtype, onProgress, true);
+  if (!buffer) {
+    throw new Error('Failed to load model bytes from local storage.');
+  }
 
-  // Try WebGPU first if available in the browser, else WASM.
-  // CRITICAL: Disable CPU memory arena and memory pattern pre-allocation!
-  // Without enableCpuMemArena: false and enableMemPattern: false, ONNX Runtime pre-allocates
-  // an 8.4 GB memory arena for BiRefNet's 1024x1024 feature maps, which exceeds the 4 GB
-  // 32-bit WebAssembly address space limit and throws "OrtRun() ERROR_CODE: 6, std::bad_alloc".
-  // Disabling the arena reduces peak memory from 8,447 MB to ~650 MB.
-  const hasWebGpu = typeof self.navigator !== 'undefined' && 'gpu' in self.navigator;
+  const baseSessionOpts = {
+    graphOptimizationLevel: profile.tier === 'high' ? ('all' as const) : ('basic' as const),
+    enableCpuMemArena: false,
+    enableMemPattern: false,
+    intraOpNumThreads: profile.wasmThreads,
+    interOpNumThreads: 1,
+    extra: {
+      session: {
+        disable_prepacking: '1',
+        use_ort_model_bytes_directly: '1',
+        use_ort_model_bytes_for_initializers: '1',
+      },
+      memory: {
+        enable_memory_arena_shrinkage: 'cpu:0',
+      },
+    },
+  };
+
   let session: ort.InferenceSession | null = null;
 
-  if (hasWebGpu) {
+  // On high-tier GPUs or lite512 with WebGPU, try WebGPU first.
+  // On ChromeOS / low-memory devices running lite512, try WebGPU only if available,
+  // and cleanly fall back to single/dual-threaded WASM if WebGPU fails or rejects.
+  if (profile.hasWebGpu && (dtype === 'lite512' || profile.gpuCanRunFull1024)) {
     try {
       session = await ort.InferenceSession.create(buffer, {
+        ...baseSessionOpts,
         executionProviders: ['webgpu'],
-        graphOptimizationLevel: 'all',
-        enableCpuMemArena: false,
-        enableMemPattern: false,
-        extra: {
-          session: {
-            disable_prepacking: '1',
-            use_ort_model_bytes_directly: '1',
-            use_ort_model_bytes_for_initializers: '1',
-          },
-          memory: {
-            enable_memory_arena_shrinkage: 'cpu:0',
-          },
-        },
       });
       executionProviderUsed = 'webgpu';
     } catch {
@@ -162,21 +283,14 @@ async function getOrCreateSession(
   }
 
   if (!session) {
+    // Full 1024x1024 fp16 overflows 32-bit WASM heap -> auto-downgrade to lite512 for WASM!
+    if (dtype === 'fp16') {
+      return createSessionForDtype('lite512', profile, onProgress);
+    }
+
     session = await ort.InferenceSession.create(buffer, {
+      ...baseSessionOpts,
       executionProviders: ['wasm'],
-      graphOptimizationLevel: 'all',
-      enableCpuMemArena: false,
-      enableMemPattern: false,
-      extra: {
-        session: {
-          disable_prepacking: '1',
-          use_ort_model_bytes_directly: '1',
-          use_ort_model_bytes_for_initializers: '1',
-        },
-        memory: {
-          enable_memory_arena_shrinkage: 'cpu:0',
-        },
-      },
     });
     executionProviderUsed = 'wasm';
   }
@@ -185,19 +299,18 @@ async function getOrCreateSession(
   activeDtype = dtype;
   activeBackend = backend;
 
-  return { session, backend, sizeBytes };
+  return { session, backend, sizeBytes, dtype };
 }
 
 /**
- * Resize RGBA image to 1024x1024 and normalize using BiRefNet preprocessor_config.json:
- * rescale_factor: 1/255, mean: [0.485, 0.456, 0.406], std: [0.229, 0.224, 0.225]
+ * Resize RGBA image to `dstSize x dstSize` and normalize using ImageNet mean/std.
  */
 function preprocessRgbaToChw(
   srcRgba: Uint8ClampedArray,
   srcWidth: number,
-  srcHeight: number
+  srcHeight: number,
+  dstSize: number
 ): Float32Array {
-  const dstSize = MODEL_INPUT_SIZE;
   const planeSize = dstSize * dstSize;
   const chw = new Float32Array(3 * planeSize);
 
@@ -237,16 +350,19 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
   const req = event.data;
 
   try {
+    const profile = await detectDeviceProfile();
+    const targetDtype: ModelDtype = req.type === 'CLEAR_CACHE' ? profile.preferredDtype : req.dtype || profile.preferredDtype;
+
     if (req.type === 'CHECK_STATUS') {
-      const status = await checkModelStatus(req.dtype);
+      const status = await checkModelStatus(targetDtype);
       post({
         type: 'STATUS_RESULT',
-        dtype: req.dtype,
+        dtype: targetDtype,
         cached: status.cached,
         backend: status.backend,
         sizeBytes: status.sizeBytes,
         expectedBytes: status.expectedBytes,
-        sessionLoaded: activeSession !== null && activeDtype === req.dtype,
+        sessionLoaded: activeSession !== null && activeDtype === targetDtype,
         ep: executionProviderUsed,
       });
       return;
@@ -264,10 +380,10 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         activeBackend = null;
       }
       await clearCachedModels();
-      const status = await checkModelStatus('fp16');
+      const status = await checkModelStatus(profile.preferredDtype);
       post({
         type: 'STATUS_RESULT',
-        dtype: 'fp16',
+        dtype: profile.preferredDtype,
         cached: status.cached,
         backend: status.backend,
         sizeBytes: status.sizeBytes,
@@ -278,16 +394,24 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       return;
     }
 
-    if (req.type === 'DOWNLOAD_MODEL') {
-      const { backend, sizeBytes } = await getOrCreateSession(req.dtype, (progress) => {
-        post({ type: 'DOWNLOAD_PROGRESS', progress });
-      });
+    // Background pre-cache on page load: streams chunks straight into OPFS/IDB
+    // WITHOUT compiling the ONNX session into RAM/VRAM until the user actually uploads an image!
+    // This completely eliminates the landing-page tab freeze on low-RAM laptops / Chromebooks.
+    if (req.type === 'PRECACHE_MODEL' || req.type === 'DOWNLOAD_MODEL') {
+      await ensureOrtWasmBinary(false);
+      const { backend, sizeBytes } = await ensureModelDownloaded(
+        targetDtype,
+        (progress) => {
+          post({ type: 'DOWNLOAD_PROGRESS', progress });
+        },
+        false
+      );
       post({
         type: 'MODEL_READY',
-        dtype: req.dtype,
+        dtype: targetDtype,
         backend,
         sizeBytes,
-        ep: executionProviderUsed,
+        ep: profile.hasWebGpu ? 'webgpu' : 'wasm',
       });
       return;
     }
@@ -302,51 +426,104 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         percent: 8,
       });
 
-      const { session, backend } = await getOrCreateSession(req.dtype, (progress) => {
-        post({ type: 'DOWNLOAD_PROGRESS', progress });
-      });
+      const runWithDtype = async (dtypeToRun: ModelDtype) => {
+        const { session, backend, dtype: resolvedDtype } = await createSessionForDtype(
+          dtypeToRun,
+          profile,
+          (progress) => {
+            post({ type: 'DOWNLOAD_PROGRESS', progress });
+          }
+        );
 
-      post({
-        type: 'INFERENCE_STAGE',
-        id: req.id,
-        stage: 'Preparing image...',
-        percent: 25,
-      });
+        const inputSize = MODEL_META[resolvedDtype].inputSize;
 
-      const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
-      const chwData = preprocessRgbaToChw(srcRgba, req.width, req.height);
-      const inputTensor = new ort.Tensor('float32', chwData, [1, 3, MODEL_INPUT_SIZE, MODEL_INPUT_SIZE]);
+        post({
+          type: 'INFERENCE_STAGE',
+          id: req.id,
+          stage: 'Preparing image...',
+          percent: 25,
+        });
 
-      post({
-        type: 'INFERENCE_STAGE',
-        id: req.id,
-        stage: 'Removing background...',
-        percent: 32,
-      });
+        const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
+        const chwData = preprocessRgbaToChw(srcRgba, req.width, req.height, inputSize);
+        const inputTensor = new ort.Tensor('float32', chwData, [1, 3, inputSize, inputSize]);
 
-      const inputName = session.inputNames[0] || 'input_image';
-      const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
-      const results = await session.run(feeds);
+        post({
+          type: 'INFERENCE_STAGE',
+          id: req.id,
+          stage: 'Removing background...',
+          percent: 32,
+        });
 
-      post({
-        type: 'INFERENCE_STAGE',
-        id: req.id,
-        stage: 'Refining edges...',
-        percent: 94,
-      });
+        const inputName = session.inputNames[0] || 'input_image';
+        const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
+        const results = await session.run(feeds);
 
-      const outputName = session.outputNames[0] || 'output_image';
-      const outputTensor = results[outputName];
-      const rawData = outputTensor.data;
+        post({
+          type: 'INFERENCE_STAGE',
+          id: req.id,
+          stage: 'Refining edges...',
+          percent: 94,
+        });
 
-      const pixelCount = MODEL_INPUT_SIZE * MODEL_INPUT_SIZE;
-      const alphaMask = new Uint8Array(pixelCount);
+        const outputName = session.outputNames[0] || 'output_image';
+        const outputTensor = results[outputName];
+        const rawData = outputTensor.data;
 
-      // Apply sigmoid(x) * 255 as specified in BiRefNet-ONNX README
-      for (let i = 0; i < pixelCount; i++) {
-        const val = Number(rawData[i]);
-        const sig = 1 / (1 + Math.exp(-val));
-        alphaMask[i] = Math.max(0, Math.min(255, Math.round(sig * 255)));
+        const pixelCount = inputSize * inputSize;
+        const alphaMask = new Uint8Array(pixelCount);
+
+        for (let i = 0; i < pixelCount; i++) {
+          const val = Number(rawData[i]);
+          const sig = 1 / (1 + Math.exp(-val));
+          alphaMask[i] = Math.max(0, Math.min(255, Math.round(sig * 255)));
+        }
+
+        // Release intermediate tensors promptly
+        inputTensor.dispose?.();
+        outputTensor.dispose?.();
+
+        // On low-tier laptops, release the session after inference if RAM is tight?
+        // Actually keeping lite512 (~94MB) warm makes the 2nd image fast, while releasing
+        // fp16 on fallback prevents lingering memory pressure.
+        return { alphaMask, inputSize, backend };
+      };
+
+      let output: { alphaMask: Uint8Array; inputSize: number; backend: 'opfs' | 'idb' };
+      try {
+        output = await runWithDtype(targetDtype);
+      } catch (firstErr) {
+        // Auto-fallback: if full 1024x1024 fp16 fails (GPU OOM / device lost / bad_alloc),
+        // automatically downgrade to lite512 and retry seamlessly!
+        if (targetDtype !== 'lite512') {
+          if (activeSession) {
+            try {
+              await activeSession.release();
+            } catch {
+              // ignore
+            }
+            activeSession = null;
+          }
+          profile.tier = 'low';
+          profile.preferredDtype = 'lite512';
+          profile.gpuCanRunFull1024 = false;
+          output = await runWithDtype('lite512');
+        } else if (executionProviderUsed === 'webgpu') {
+          // If WebGPU failed even on lite512 (e.g. broken Chromebook GPU driver),
+          // automatically fall back to throttled WASM CPU execution!
+          if (activeSession) {
+            try {
+              await activeSession.release();
+            } catch {
+              // ignore
+            }
+            activeSession = null;
+          }
+          profile.hasWebGpu = false;
+          output = await runWithDtype('lite512');
+        } else {
+          throw firstErr;
+        }
       }
 
       const durationMs = Math.round(performance.now() - t0);
@@ -355,14 +532,14 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         {
           type: 'INFERENCE_RESULT',
           id: req.id,
-          alphaMask: alphaMask.buffer,
-          maskWidth: MODEL_INPUT_SIZE,
-          maskHeight: MODEL_INPUT_SIZE,
+          alphaMask: output.alphaMask.buffer as ArrayBuffer,
+          maskWidth: output.inputSize,
+          maskHeight: output.inputSize,
           durationMs,
-          backend,
+          backend: output.backend,
           ep: executionProviderUsed,
         },
-        [alphaMask.buffer]
+        [output.alphaMask.buffer as ArrayBuffer]
       );
       return;
     }

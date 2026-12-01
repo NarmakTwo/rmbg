@@ -42,11 +42,11 @@ export function useBiRefNet() {
   >(new Map());
 
   const [state, setState] = useState<BiRefNetState>({
-    dtype: 'fp16',
+    dtype: 'lite512',
     cached: false,
     backend: 'none',
     sizeBytes: 0,
-    expectedBytes: 520175713,
+    expectedBytes: 98484532,
     sessionLoaded: false,
     ep: 'wasm',
     isDownloading: false,
@@ -184,8 +184,9 @@ export function useBiRefNet() {
       }
     };
 
-    // Check status and automatically cache the model into OPFS / IDB on startup
-    const initMsg: WorkerRequest = { type: 'DOWNLOAD_MODEL', dtype: 'fp16' };
+    // Auto-detect hardware tier in the worker and silently pre-cache the matching model to OPFS/IDB
+    // (streams to disk without allocating RAM/VRAM until the user uploads an image).
+    const initMsg: WorkerRequest = { type: 'PRECACHE_MODEL' };
     worker.postMessage(initMsg);
 
     return () => {
@@ -283,19 +284,26 @@ export function useBiRefNet() {
         throw new Error('Inference worker is not initialized.');
       }
 
-      const targetDtype = dtypeOverride || state.dtype;
       const width = imageElement.naturalWidth || imageElement.width;
       const height = imageElement.naturalHeight || imageElement.height;
 
+      // Downscale huge photos (e.g. 4000x3000 phone shots) to <= 1024px before sending to the worker
+      // so we don't clone 48 MB of raw RGBA pixels across threads on low-RAM laptops.
+      // (Full original resolution is still preserved on the main canvas for HD download!)
+      const maxWorkerDim = 1024;
+      const scale = Math.min(1, maxWorkerDim / Math.max(width, height));
+      const sendW = Math.max(1, Math.round(width * scale));
+      const sendH = Math.max(1, Math.round(height * scale));
+
       const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
+      canvas.width = sendW;
+      canvas.height = sendH;
       const ctx = canvas.getContext('2d');
       if (!ctx) {
         throw new Error('Could not create 2D canvas context.');
       }
-      ctx.drawImage(imageElement, 0, 0, width, height);
-      const imageData = ctx.getImageData(0, 0, width, height);
+      ctx.drawImage(imageElement, 0, 0, sendW, sendH);
+      const imageData = ctx.getImageData(0, 0, sendW, sendH);
       const rgbaBuffer = imageData.data.buffer.slice(0);
 
       const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -310,7 +318,7 @@ export function useBiRefNet() {
           ? Math.max(2, Math.ceil(lastDurationMsRef.current / 1000))
           : prev.sessionLoaded
             ? 8
-            : 24,
+            : 18,
         elapsedSeconds: 0,
         error: null,
       }));
@@ -320,15 +328,15 @@ export function useBiRefNet() {
         const req: WorkerRequest = {
           type: 'RUN_INFERENCE',
           id,
-          dtype: targetDtype,
+          dtype: dtypeOverride,
           rgbaBuffer,
-          width,
-          height,
+          width: sendW,
+          height: sendH,
         };
         worker.postMessage(req, [rgbaBuffer]);
       });
     },
-    [state.dtype]
+    []
   );
 
   return {
