@@ -35,10 +35,11 @@ export interface SegmentationOutput {
 interface TimingStats {
   initSec: number;
   inferSec: number;
+  gpuDispatches: number;
   samples: number;
 }
 
-const TIMING_STORAGE_KEY = 'removebg_perf_calibration_v1';
+const TIMING_STORAGE_KEY = 'removebg_perf_calibration_v2';
 
 function readTimingStore(): Record<string, TimingStats> {
   try {
@@ -55,6 +56,7 @@ function saveTimingSample(
   ep: 'webgpu' | 'wasm',
   initDurationMs: number,
   inferDurationMs: number,
+  totalGpuDispatches: number,
   wasCold: boolean
 ) {
   try {
@@ -63,15 +65,16 @@ function saveTimingSample(
     const prev = store[key];
     const inferSec = Math.max(0.5, inferDurationMs / 1000);
     const initSec = wasCold ? Math.max(0.5, initDurationMs / 1000) : prev?.initSec ?? 8;
+    const gpuDispatches = totalGpuDispatches > 0 ? totalGpuDispatches : prev?.gpuDispatches ?? 0;
 
     if (!prev) {
-      store[key] = { initSec, inferSec, samples: 1 };
+      store[key] = { initSec, inferSec, gpuDispatches, samples: 1 };
     } else {
-      // Exponential moving average so the device learns its exact speed quickly
-      const alpha = 0.55;
+      const alpha = 0.6;
       store[key] = {
         initSec: wasCold ? prev.initSec * (1 - alpha) + initSec * alpha : prev.initSec,
         inferSec: prev.inferSec * (1 - alpha) + inferSec * alpha,
+        gpuDispatches,
         samples: prev.samples + 1,
       };
     }
@@ -81,31 +84,13 @@ function saveTimingSample(
   }
 }
 
-/**
- * Hardware-aware prior estimates (in seconds) before the first local timing is measured.
- * Deliberately realistic rather than optimistic so the bar never races to 90% and stalls!
- */
-function getCalibratedEstimate(dtype: ModelDtype, ep: 'webgpu' | 'wasm'): TimingStats {
+function getCalibratedEstimate(dtype: ModelDtype, ep: 'webgpu' | 'wasm'): TimingStats | null {
   const store = readTimingStore();
-  const key = `${dtype}_${ep}`;
-  if (store[key]) return store[key];
-
-  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : null;
-  const ua = nav?.userAgent || '';
-  const cores = nav?.hardwareConcurrency || 4;
-  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : 8;
-  const isChromeOS = /\bCrOS\b/i.test(ua);
-  const slowFactor = isChromeOS ? 1.8 : cores <= 4 || mem <= 4 ? 1.5 : 1.0;
-
-  if (dtype === 'fp16' && ep === 'webgpu') {
-    return { initSec: 12 * slowFactor, inferSec: 6 * slowFactor, samples: 0 };
-  }
-  // lite512 on WASM CPU
-  return { initSec: 8 * slowFactor, inferSec: 18 * slowFactor, samples: 0 };
+  return store[`${dtype}_${ep}`] || null;
 }
 
 function formatRemaining(seconds: number): string {
-  if (seconds <= 1) return '~1s remaining';
+  if (seconds < 1.5) return '~1s remaining';
   if (seconds < 60) return `~${Math.round(seconds)}s remaining`;
   const mins = Math.floor(seconds / 60);
   const secs = Math.round(seconds % 60);
@@ -144,11 +129,20 @@ export function useBiRefNet() {
     error: null,
   });
 
-  // Per-phase real timing trackers (refs so the 200ms ticker always has exact timestamps)
   const jobStartRef = useRef<number>(0);
   const phaseStartRef = useRef<number>(0);
   const downloadStartRef = useRef<number | null>(null);
   const downloadSpeedBpsRef = useRef<number | null>(null);
+  const gpuProgressRef = useRef<{
+    dispatchesDone: number;
+    expectedDispatches: number;
+    lastTickTs: number;
+  }>({
+    dispatchesDone: 0,
+    expectedDispatches: 0,
+    lastTickTs: 0,
+  });
+
   const activePhaseRef = useRef<{
     phase: InferencePhase;
     dtype: ModelDtype;
@@ -225,6 +219,14 @@ export function useBiRefNet() {
       } else if (msg.type === 'INFERENCE_STAGE') {
         const now = performance.now();
         phaseStartRef.current = now;
+        if (msg.phase === 'inferencing') {
+          const calibrated = getCalibratedEstimate(msg.dtype, msg.ep);
+          gpuProgressRef.current = {
+            dispatchesDone: 0,
+            expectedDispatches: calibrated?.gpuDispatches || (msg.dtype === 'fp16' ? 3500 : 2800),
+            lastTickTs: now,
+          };
+        }
         activePhaseRef.current = {
           ...activePhaseRef.current,
           phase: msg.phase,
@@ -240,12 +242,22 @@ export function useBiRefNet() {
           processingStage: msg.stage,
           ep: msg.ep,
         }));
+      } else if (msg.type === 'INFERENCE_GPU_TICK') {
+        gpuProgressRef.current = {
+          dispatchesDone: msg.dispatchesDone,
+          expectedDispatches: Math.max(
+            msg.expectedDispatches || gpuProgressRef.current.expectedDispatches,
+            msg.dispatchesDone + 50
+          ),
+          lastTickTs: performance.now(),
+        };
       } else if (msg.type === 'INFERENCE_RESULT') {
         saveTimingSample(
           msg.dtypeUsed,
           msg.ep,
           msg.initDurationMs,
           msg.inferDurationMs,
+          msg.totalGpuDispatches,
           msg.sessionWasCold
         );
 
@@ -306,7 +318,14 @@ export function useBiRefNet() {
     };
   }, []);
 
-  // Calibrated, phase-weighted progress & honest ETA ticker
+  // Honest progress & ETA engine:
+  // 1. Download phase: exact byte progress + measured throughput ETA.
+  // 2. WebGPU inference phase: live GPU shader dispatch counter (real progress & real dispatch-rate ETA!).
+  // 3. WASM / Init phase:
+  //    - If we have a real measured calibration from this exact device in localStorage, use a clean linear bar + ETA.
+  //    - If it's the VERY FIRST uncalibrated run on an unknown device, NEVER fabricate a fake countdown or sprint to 70%+:
+  //      show "Calibrating speed on this device..." and advance slowly/honestly until calibrated.
+  //    - If any phase ever exceeds its calibrated time, adaptively stretch the estimate rather than freezing at "2s remaining".
   useEffect(() => {
     if (!state.isProcessing) return;
 
@@ -319,18 +338,16 @@ export function useBiRefNet() {
         const phaseElapsedSec = Math.max(0, (now - phaseStartRef.current) / 1000);
         const { phase, dtype, ep, sessionWasCold, neededDownload } = activePhaseRef.current;
 
-        const est = getCalibratedEstimate(dtype, ep);
-        const initEstSec = sessionWasCold ? est.initSec : 0;
-        const inferEstSec = est.inferSec;
+        const calibrated = getCalibratedEstimate(dtype, ep);
+        const hasCalibration = calibrated !== null;
 
-        // Allocate clean, honest progress bands per active phase
         const dlSpan = neededDownload ? 30 : 0;
-        const initSpan = sessionWasCold ? (neededDownload ? 20 : 30) : 0;
+        const initSpan = sessionWasCold ? (neededDownload ? 15 : 20) : 0;
         const inferStart = dlSpan + initSpan;
-        const inferSpan = 95 - inferStart;
+        const inferSpan = 96 - inferStart;
 
         let targetPct = prev.processingPercent;
-        let etaLabel = prev.etaLabel;
+        let etaLabel = '';
 
         if (phase === 'downloading') {
           if (prev.isDownloading && prev.downloadProgress) {
@@ -343,55 +360,86 @@ export function useBiRefNet() {
             const bps = downloadSpeedBpsRef.current;
             if (bps && bps > 0) {
               const dlRemSec = remainingBytes / bps;
-              etaLabel = formatRemaining(dlRemSec + initEstSec + inferEstSec);
+              const postDlSec = hasCalibration
+                ? (sessionWasCold ? calibrated.initSec : 0) + calibrated.inferSec
+                : 0;
+              etaLabel = hasCalibration
+                ? formatRemaining(dlRemSec + postDlSec)
+                : `Download: ${formatRemaining(dlRemSec)}`;
             } else {
-              etaLabel = 'Estimating...';
+              etaLabel = 'Measuring speed...';
             }
           } else {
-            targetPct = Math.min(8, Math.max(2, Math.round(totalElapsedSec * 3)));
-            etaLabel = formatRemaining(initEstSec + inferEstSec);
+            targetPct = Math.min(5, Math.max(2, Math.round(totalElapsedSec * 2)));
+            etaLabel = hasCalibration
+              ? formatRemaining((sessionWasCold ? calibrated.initSec : 0) + calibrated.inferSec)
+              : 'Calibrating...';
           }
         } else if (phase === 'initializing') {
-          // Linear up to 80% of init band, then gently approaches 95% of init band
-          const linearFrac = phaseElapsedSec / Math.max(1, initEstSec);
-          const boundedFrac =
-            linearFrac <= 0.8
-              ? linearFrac
-              : 0.8 + 0.16 * (1 - Math.exp(-(linearFrac - 0.8) * 1.4));
-          targetPct = Math.round(dlSpan + boundedFrac * initSpan);
-
-          if (phaseElapsedSec <= initEstSec) {
-            etaLabel = formatRemaining(initEstSec - phaseElapsedSec + inferEstSec);
+          if (hasCalibration) {
+            const initEst = Math.max(1, calibrated.initSec);
+            // Pure linear up to 92% of init band, then gently approaches 98%
+            const frac =
+              phaseElapsedSec <= initEst * 0.92
+                ? phaseElapsedSec / initEst
+                : 0.92 + 0.06 * (1 - Math.exp(-(phaseElapsedSec - initEst * 0.92) / initEst));
+            targetPct = Math.round(dlSpan + frac * initSpan);
+            const initRem = Math.max(0, initEst - phaseElapsedSec);
+            etaLabel = formatRemaining(initRem + calibrated.inferSec);
           } else {
-            etaLabel = `Still starting engine... (${formatRemaining(inferEstSec)} after)`;
+            // Uncalibrated first cold start: slow steady crawl through init band, honest label
+            const frac = 1 - Math.exp(-phaseElapsedSec / 20);
+            targetPct = Math.round(dlSpan + frac * initSpan * 0.85);
+            etaLabel = 'First-run setup...';
           }
         } else if (phase === 'preprocessing') {
-          targetPct = Math.max(prev.processingPercent, inferStart + 2);
-          etaLabel = formatRemaining(inferEstSec);
+          targetPct = Math.max(prev.processingPercent, inferStart);
+          etaLabel = hasCalibration ? formatRemaining(calibrated.inferSec) : 'Processing...';
         } else if (phase === 'inferencing') {
-          // Linear progression across expected inference time up to 82% of the inference band,
-          // then smooth logarithmic tail that never falsely slams into 96% early!
-          const ratio = phaseElapsedSec / Math.max(1.5, inferEstSec);
-          const frac =
-            ratio <= 0.82
-              ? ratio
-              : 0.82 + 0.14 * (1 - Math.exp(-(ratio - 0.82) * 0.9));
-          targetPct = Math.min(95, Math.round(inferStart + frac * inferSpan));
+          const gpu = gpuProgressRef.current;
 
-          if (phaseElapsedSec < inferEstSec * 0.95) {
-            etaLabel = formatRemaining(inferEstSec - phaseElapsedSec);
-          } else if (phaseElapsedSec < inferEstSec * 1.5) {
-            etaLabel = 'Almost done...';
+          if (ep === 'webgpu' && gpu.dispatchesDone > 20 && gpu.expectedDispatches > 0) {
+            // REAL progress directly from live WebGPU shader dispatch count!
+            const rawFrac = Math.min(0.97, gpu.dispatchesDone / gpu.expectedDispatches);
+            targetPct = Math.round(inferStart + rawFrac * inferSpan);
+
+            if (phaseElapsedSec > 0.5 && rawFrac > 0.04) {
+              // Real measured throughput: dispatches per second -> exact remaining seconds
+              const rate = gpu.dispatchesDone / phaseElapsedSec;
+              const remDispatches = Math.max(0, gpu.expectedDispatches - gpu.dispatchesDone);
+              const remSec = remDispatches / Math.max(1, rate);
+              etaLabel = rawFrac >= 0.95 ? 'Finishing up...' : formatRemaining(remSec);
+            } else {
+              etaLabel = hasCalibration ? formatRemaining(calibrated.inferSec) : 'Measuring GPU speed...';
+            }
+          } else if (hasCalibration) {
+            // Calibrated WASM run: strictly linear up to 92% using this device's measured speed!
+            const inferEst = Math.max(1.5, calibrated.inferSec);
+            if (phaseElapsedSec <= inferEst * 0.92) {
+              const frac = phaseElapsedSec / inferEst;
+              targetPct = Math.round(inferStart + frac * inferSpan);
+              etaLabel = formatRemaining(inferEst - phaseElapsedSec);
+            } else {
+              // Past 92% of calibrated estimate: NEVER freeze at "2s remaining"!
+              const overtime = phaseElapsedSec - inferEst * 0.92;
+              const frac = 0.92 + 0.06 * (1 - Math.exp(-overtime / Math.max(8, inferEst * 0.6)));
+              targetPct = Math.min(96, Math.round(inferStart + frac * inferSpan));
+              etaLabel = overtime < 5 ? 'Almost done...' : 'Still working...';
+            }
           } else {
-            etaLabel = 'Taking longer than usual...';
+            // VERY FIRST uncalibrated WASM run on this device:
+            // Do NOT sprint to 70% or fake a "12s -> 2s" countdown!
+            // Crawl gently (half-life 45s) and be honest that this first run is calibrating.
+            const frac = 0.85 * (1 - Math.exp(-phaseElapsedSec / 45));
+            targetPct = Math.round(inferStart + frac * inferSpan);
+            etaLabel = 'First run (calibrating speed)...';
           }
         } else if (phase === 'postprocessing') {
-          targetPct = 97;
+          targetPct = 98;
           etaLabel = 'Finishing up...';
         }
 
-        // Never move the progress bar backward
-        const nextPct = Math.min(98, Math.max(prev.processingPercent, targetPct));
+        const nextPct = Math.min(99, Math.max(prev.processingPercent, targetPct));
 
         return {
           ...prev,
@@ -473,25 +521,43 @@ export function useBiRefNet() {
       jobStartRef.current = now;
       phaseStartRef.current = now;
       downloadSpeedBpsRef.current = null;
+
+      const targetDtype = options?.dtype || state.dtype;
+      const expectedEp: 'webgpu' | 'wasm' =
+        (options?.gpuLimitPercent ?? 100) === 0
+          ? 'wasm'
+          : targetDtype === 'fp16'
+            ? state.ep
+            : 'wasm';
+      const sessionWasCold =
+        !state.sessionLoaded || (options?.dtype !== undefined && options.dtype !== state.dtype);
+
       activePhaseRef.current = {
         phase: 'downloading',
-        dtype: options?.dtype || state.dtype,
-        ep: state.ep,
-        sessionWasCold: !state.sessionLoaded || (options?.dtype !== undefined && options.dtype !== state.dtype),
+        dtype: targetDtype,
+        ep: expectedEp,
+        sessionWasCold,
         neededDownload: false,
       };
 
-      const est = getCalibratedEstimate(activePhaseRef.current.dtype, state.ep);
-      const initialEtaSec =
-        (activePhaseRef.current.sessionWasCold ? est.initSec : 0) + est.inferSec;
+      const calibrated = getCalibratedEstimate(targetDtype, expectedEp);
+      gpuProgressRef.current = {
+        dispatchesDone: 0,
+        expectedDispatches: calibrated?.gpuDispatches || (targetDtype === 'fp16' ? 3500 : 2800),
+        lastTickTs: now,
+      };
+
+      const initialEtaLabel = calibrated
+        ? formatRemaining((sessionWasCold ? calibrated.initSec : 0) + calibrated.inferSec)
+        : 'First run (calibrating speed)...';
 
       setState((prev) => ({
         ...prev,
         isProcessing: true,
         processingPhase: 'downloading',
         processingStage: 'Loading model...',
-        processingPercent: 2,
-        etaLabel: formatRemaining(initialEtaSec),
+        processingPercent: 1,
+        etaLabel: initialEtaLabel,
         elapsedSeconds: 0,
         error: null,
       }));
@@ -503,6 +569,7 @@ export function useBiRefNet() {
           id,
           dtype: options?.dtype,
           gpuLimitPercent: options?.gpuLimitPercent,
+          expectedGpuDispatches: calibrated?.gpuDispatches || 0,
           rgbaBuffer,
           width: sendW,
           height: sendH,

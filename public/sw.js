@@ -1,5 +1,5 @@
 /* eslint-disable no-restricted-globals */
-const CACHE_NAME = 'removebg-static-v7';
+const CACHE_NAME = 'removebg-static-v8';
 
 // Core static assets and ONNX Runtime Web JS/small WASM files to pre-cache so the site works offline
 const PRECACHE_URLS = [

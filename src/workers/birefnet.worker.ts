@@ -33,6 +33,50 @@ let activeBackend: 'opfs' | 'idb' | null = null;
 let activeGpuLimitPercent = 100;
 let executionProviderUsed: 'webgpu' | 'wasm' = 'wasm';
 
+// Live WebGPU shader dispatch counter!
+// Wrapping GPUComputePassEncoder.prototype.dispatchWorkgroups lets us report ACTUAL
+// real-time progress through the ~3,000+ WebGPU shader dispatches during session.run()
+// instead of guessing with a timer.
+let liveGpuDispatches = 0;
+let lastGpuDispatchReportTs = 0;
+let activeInferenceJobId: string | null = null;
+let expectedGpuDispatchesForRun = 0;
+let gpuInstrumentationInstalled = false;
+
+function installWebGpuProgressHook() {
+  if (gpuInstrumentationInstalled) return;
+  const g = self as unknown as {
+    GPUComputePassEncoder?: {
+      prototype?: {
+        dispatchWorkgroups?: (...args: unknown[]) => unknown;
+      };
+    };
+  };
+  const proto = g.GPUComputePassEncoder?.prototype;
+  if (!proto || typeof proto.dispatchWorkgroups !== 'function') return;
+
+  const origDispatch = proto.dispatchWorkgroups;
+  proto.dispatchWorkgroups = function (this: unknown, ...args: unknown[]) {
+    liveGpuDispatches++;
+    if (activeInferenceJobId) {
+      const now = performance.now();
+      if (now - lastGpuDispatchReportTs >= 150) {
+        lastGpuDispatchReportTs = now;
+        post({
+          type: 'INFERENCE_GPU_TICK',
+          id: activeInferenceJobId,
+          dispatchesDone: liveGpuDispatches,
+          expectedDispatches: expectedGpuDispatchesForRun,
+        });
+      }
+    }
+    return origDispatch.apply(this, args);
+  };
+  gpuInstrumentationInstalled = true;
+}
+
+installWebGpuProgressHook();
+
 interface GPUAdapterLike {
   limits?: {
     maxBufferSize?: number;
@@ -162,6 +206,7 @@ export type WorkerRequest =
       id: string;
       dtype?: ModelDtype;
       gpuLimitPercent?: number;
+      expectedGpuDispatches?: number;
       rgbaBuffer: ArrayBuffer;
       width: number;
       height: number;
@@ -208,6 +253,12 @@ export type WorkerResponse =
       sessionWasCold: boolean;
     }
   | {
+      type: 'INFERENCE_GPU_TICK';
+      id: string;
+      dispatchesDone: number;
+      expectedDispatches: number;
+    }
+  | {
       type: 'INFERENCE_RESULT';
       id: string;
       alphaMask: ArrayBuffer;
@@ -216,6 +267,7 @@ export type WorkerResponse =
       durationMs: number;
       initDurationMs: number;
       inferDurationMs: number;
+      totalGpuDispatches: number;
       backend: 'opfs' | 'idb';
       ep: 'webgpu' | 'wasm';
       dtypeUsed: ModelDtype;
@@ -551,9 +603,20 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         });
 
         const inferStart = performance.now();
-        const inputName = session.inputNames[0] || 'input_image';
-        const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
-        const results = await session.run(feeds);
+        liveGpuDispatches = 0;
+        lastGpuDispatchReportTs = inferStart;
+        activeInferenceJobId = req.id;
+        expectedGpuDispatchesForRun = req.expectedGpuDispatches || 0;
+
+        let results: ort.InferenceSession.OnnxValueMapType;
+        try {
+          const inputName = session.inputNames[0] || 'input_image';
+          const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
+          results = await session.run(feeds);
+        } finally {
+          activeInferenceJobId = null;
+        }
+        const totalGpuDispatches = liveGpuDispatches;
 
         if (gpuLimitPercent < 100 && gpuLimitPercent > 0) {
           const paceDelayMs = Math.round(((100 - gpuLimitPercent) / 100) * 600);
@@ -614,6 +677,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           wasCold,
           initDurationMs,
           inferDurationMs,
+          totalGpuDispatches,
         };
       };
 
@@ -625,6 +689,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         wasCold: boolean;
         initDurationMs: number;
         inferDurationMs: number;
+        totalGpuDispatches: number;
       };
       try {
         output = await runWithDtype(requestedDtype, explicitUserChoice);
@@ -670,6 +735,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           durationMs,
           initDurationMs: output.initDurationMs,
           inferDurationMs: output.inferDurationMs,
+          totalGpuDispatches: output.totalGpuDispatches,
           backend: output.backend,
           ep: executionProviderUsed,
           dtypeUsed: output.dtypeUsed,
