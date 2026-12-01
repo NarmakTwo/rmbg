@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { FaGithub } from 'react-icons/fa';
 import { Navbar } from './components/Navbar';
-import { HeroSection } from './components/HeroSection';
+import { HeroSection, type ModelChoice } from './components/HeroSection';
 import { EditorWorkspace, type StudioJob } from './components/EditorWorkspace';
 import { useBiRefNet } from './lib/useBiRefNet';
 import type { ModelDtype } from './lib/modelStorage';
@@ -11,6 +11,15 @@ export function App() {
   const { state: modelState, segmentImage } = useBiRefNet();
 
   const [activeJob, setActiveJob] = useState<StudioJob | null>(null);
+  const [selectedModel, setSelectedModel] = useState<ModelChoice>(() => {
+    try {
+      const saved = window.localStorage.getItem('removebg_model_choice');
+      if (saved === 'auto' || saved === 'lite512' || saved === 'fp16') return saved;
+    } catch {
+      // ignore
+    }
+    return 'auto';
+  });
   const [gpuLimitPercent, setGpuLimitPercent] = useState<number>(() => {
     try {
       const saved = window.localStorage.getItem('removebg_gpu_limit');
@@ -24,6 +33,15 @@ export function App() {
     return 100;
   });
   const hiddenFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleSelectModel = useCallback((choice: ModelChoice) => {
+    setSelectedModel(choice);
+    try {
+      window.localStorage.setItem('removebg_model_choice', choice);
+    } catch {
+      // ignore
+    }
+  }, []);
 
   const handleChangeGpuLimit = useCallback((pct: number) => {
     setGpuLimitPercent(pct);
@@ -41,6 +59,8 @@ export function App() {
   const processLoadedImage = useCallback(
     async (objectUrl: string, fileName: string, dtypeOverride?: ModelDtype, gpuLimitOverride?: number) => {
       const effectiveGpuLimit = gpuLimitOverride ?? gpuLimitPercent;
+      const effectiveDtype: ModelDtype | undefined =
+        dtypeOverride ?? (selectedModel === 'auto' ? undefined : selectedModel);
       const img = new Image();
       img.crossOrigin = 'anonymous';
 
@@ -60,7 +80,7 @@ export function App() {
 
         try {
           const result = await segmentImage(img, {
-            dtype: dtypeOverride,
+            dtype: effectiveDtype,
             gpuLimitPercent: effectiveGpuLimit,
           });
           setActiveJob((prev) =>
@@ -100,7 +120,7 @@ export function App() {
 
       img.src = objectUrl;
     },
-    [segmentImage, gpuLimitPercent]
+    [segmentImage, gpuLimitPercent, selectedModel]
   );
 
   const handleSelectFile = useCallback(
@@ -173,6 +193,10 @@ export function App() {
           <HeroSection
             onSelectFile={handleSelectFile}
             onSelectUrl={handleSelectUrl}
+            selectedModel={selectedModel}
+            onSelectModel={handleSelectModel}
+            gpuLimitPercent={gpuLimitPercent}
+            onChangeGpuLimit={handleChangeGpuLimit}
           />
         )}
       </main>

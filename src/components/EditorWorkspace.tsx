@@ -511,9 +511,7 @@ export const EditorWorkspace: React.FC<EditorWorkspaceProps> = ({
                     />
                     <div className="flex items-center justify-between text-xs font-medium text-[#545f71] tabular-nums">
                       <span>Elapsed: {modelState.elapsedSeconds.toFixed(1)}s</span>
-                      {modelState.etaSeconds !== null && modelState.etaSeconds > 0 && (
-                        <span>~{modelState.etaSeconds}s remaining</span>
-                      )}
+                      {modelState.etaLabel && <span>{modelState.etaLabel}</span>}
                     </div>
                   </div>
                 </div>

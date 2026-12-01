@@ -167,6 +167,13 @@ export type WorkerRequest =
       height: number;
     };
 
+export type InferencePhase =
+  | 'downloading'
+  | 'initializing'
+  | 'preprocessing'
+  | 'inferencing'
+  | 'postprocessing';
+
 export type WorkerResponse =
   | {
       type: 'STATUS_RESULT';
@@ -177,6 +184,7 @@ export type WorkerResponse =
       expectedBytes: number;
       sessionLoaded: boolean;
       ep: 'webgpu' | 'wasm';
+      tier: 'high' | 'low';
     }
   | {
       type: 'DOWNLOAD_PROGRESS';
@@ -188,12 +196,16 @@ export type WorkerResponse =
       backend: 'opfs' | 'idb';
       sizeBytes: number;
       ep: 'webgpu' | 'wasm';
+      tier: 'high' | 'low';
     }
   | {
       type: 'INFERENCE_STAGE';
       id: string;
+      phase: InferencePhase;
       stage: string;
-      percent: number;
+      dtype: ModelDtype;
+      ep: 'webgpu' | 'wasm';
+      sessionWasCold: boolean;
     }
   | {
       type: 'INFERENCE_RESULT';
@@ -202,9 +214,12 @@ export type WorkerResponse =
       maskWidth: number;
       maskHeight: number;
       durationMs: number;
+      initDurationMs: number;
+      inferDurationMs: number;
       backend: 'opfs' | 'idb';
       ep: 'webgpu' | 'wasm';
       dtypeUsed: ModelDtype;
+      sessionWasCold: boolean;
     }
   | {
       type: 'ERROR';
@@ -225,8 +240,16 @@ async function createSessionForDtype(
   profile: DeviceProfile,
   gpuLimitPercent: number,
   explicitUserChoice: boolean,
-  onProgress?: (progress: DownloadProgress) => void
-): Promise<{ session: ort.InferenceSession; backend: 'opfs' | 'idb'; sizeBytes: number; dtype: ModelDtype }> {
+  onProgress?: (progress: DownloadProgress) => void,
+  onInitializing?: (resolvedDtype: ModelDtype, expectedEp: 'webgpu' | 'wasm') => void
+): Promise<{
+  session: ort.InferenceSession;
+  backend: 'opfs' | 'idb';
+  sizeBytes: number;
+  dtype: ModelDtype;
+  wasCold: boolean;
+  initDurationMs: number;
+}> {
   const clampedLimit = Math.max(0, Math.min(100, Math.round(gpuLimitPercent)));
   const needsRebuild =
     !activeSession ||
@@ -241,6 +264,8 @@ async function createSessionForDtype(
       backend: activeBackend,
       sizeBytes: status.sizeBytes || status.expectedBytes,
       dtype,
+      wasCold: false,
+      initDurationMs: 0,
     };
   }
 
@@ -290,10 +315,8 @@ async function createSessionForDtype(
   };
 
   let session: ort.InferenceSession | null = null;
+  const initStart = performance.now();
 
-  // Use WebGPU for full fp16 when GPU limit > 0% and WebGPU is available
-  // (either auto-detected high-tier GPU, or explicitly requested by the user via "Retry with Normal Model").
-  // Keep lite512 on exact WASM CPU so integrated Intel WebGPU drivers never output silent NaN/blank masks.
   const allowWebGpu =
     clampedLimit > 0 &&
     profile.hasWebGpu &&
@@ -301,6 +324,7 @@ async function createSessionForDtype(
     (profile.gpuCanRunFull1024 || explicitUserChoice);
 
   if (allowWebGpu) {
+    onInitializing?.(dtype, 'webgpu');
     try {
       session = await ort.InferenceSession.create(buffer, {
         ...baseSessionOpts,
@@ -315,9 +339,10 @@ async function createSessionForDtype(
   if (!session) {
     // Full 1024x1024 fp16 overflows the 32-bit WASM heap -> auto-downgrade to lite512 for WASM!
     if (dtype === 'fp16') {
-      return createSessionForDtype('lite512', profile, clampedLimit, false, onProgress);
+      return createSessionForDtype('lite512', profile, clampedLimit, false, onProgress, onInitializing);
     }
 
+    onInitializing?.(dtype, 'wasm');
     session = await ort.InferenceSession.create(buffer, {
       ...baseSessionOpts,
       executionProviders: ['wasm'],
@@ -325,12 +350,14 @@ async function createSessionForDtype(
     executionProviderUsed = 'wasm';
   }
 
+  const initDurationMs = Math.round(performance.now() - initStart);
+
   activeSession = session;
   activeDtype = dtype;
   activeBackend = backend;
   activeGpuLimitPercent = clampedLimit;
 
-  return { session, backend, sizeBytes, dtype };
+  return { session, backend, sizeBytes, dtype, wasCold: true, initDurationMs };
 }
 
 /**
@@ -395,6 +422,7 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         expectedBytes: status.expectedBytes,
         sessionLoaded: activeSession !== null && activeDtype === targetDtype,
         ep: executionProviderUsed,
+        tier: profile.tier,
       });
       return;
     }
@@ -421,13 +449,13 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         expectedBytes: status.expectedBytes,
         sessionLoaded: false,
         ep: executionProviderUsed,
+        tier: profile.tier,
       });
       return;
     }
 
     // Background pre-cache on page load: streams chunks straight into OPFS/IDB
     // WITHOUT compiling the ONNX session into RAM/VRAM until the user actually uploads an image!
-    // This completely eliminates the landing-page tab freeze on low-RAM laptops / Chromebooks.
     if (req.type === 'PRECACHE_MODEL' || req.type === 'DOWNLOAD_MODEL') {
       await ensureOrtWasmBinary(false);
       const { backend, sizeBytes } = await ensureModelDownloaded(
@@ -442,7 +470,8 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         dtype: targetDtype,
         backend,
         sizeBytes,
-        ep: profile.hasWebGpu ? 'webgpu' : 'wasm',
+        ep: profile.hasWebGpu && targetDtype === 'fp16' ? 'webgpu' : 'wasm',
+        tier: profile.tier,
       });
       return;
     }
@@ -451,25 +480,47 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
       const t0 = performance.now();
       const gpuLimitPercent = typeof req.gpuLimitPercent === 'number' ? req.gpuLimitPercent : 100;
       const explicitUserChoice = Boolean(req.dtype);
-      // If user sets GPU limit to 0%, force lite512 (WASM CPU-only)
       const requestedDtype: ModelDtype =
         gpuLimitPercent === 0 ? 'lite512' : targetDtype;
 
-      post({
-        type: 'INFERENCE_STAGE',
-        id: req.id,
-        stage: 'Loading model...',
-        percent: 8,
-      });
-
       const runWithDtype = async (dtypeToRun: ModelDtype, isExplicit: boolean) => {
-        const { session, backend, dtype: resolvedDtype } = await createSessionForDtype(
+        const expectedEp: 'webgpu' | 'wasm' =
+          gpuLimitPercent > 0 && profile.hasWebGpu && dtypeToRun === 'fp16' ? 'webgpu' : 'wasm';
+
+        post({
+          type: 'INFERENCE_STAGE',
+          id: req.id,
+          phase: 'downloading',
+          stage: 'Loading model...',
+          dtype: dtypeToRun,
+          ep: expectedEp,
+          sessionWasCold: activeSession === null || activeDtype !== dtypeToRun,
+        });
+
+        const {
+          session,
+          backend,
+          dtype: resolvedDtype,
+          wasCold,
+          initDurationMs,
+        } = await createSessionForDtype(
           dtypeToRun,
           profile,
           gpuLimitPercent,
           isExplicit,
           (progress) => {
             post({ type: 'DOWNLOAD_PROGRESS', progress });
+          },
+          (initDtype, initEp) => {
+            post({
+              type: 'INFERENCE_STAGE',
+              id: req.id,
+              phase: 'initializing',
+              stage: 'Starting engine...',
+              dtype: initDtype,
+              ep: initEp,
+              sessionWasCold: true,
+            });
           }
         );
 
@@ -478,8 +529,11 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         post({
           type: 'INFERENCE_STAGE',
           id: req.id,
+          phase: 'preprocessing',
           stage: 'Preparing image...',
-          percent: 25,
+          dtype: resolvedDtype,
+          ep: executionProviderUsed,
+          sessionWasCold: wasCold,
         });
 
         const srcRgba = new Uint8ClampedArray(req.rgbaBuffer);
@@ -489,25 +543,32 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
         post({
           type: 'INFERENCE_STAGE',
           id: req.id,
+          phase: 'inferencing',
           stage: 'Removing background...',
-          percent: 32,
+          dtype: resolvedDtype,
+          ep: executionProviderUsed,
+          sessionWasCold: wasCold,
         });
 
+        const inferStart = performance.now();
         const inputName = session.inputNames[0] || 'input_image';
         const feeds: Record<string, ort.Tensor> = { [inputName]: inputTensor };
         const results = await session.run(feeds);
 
-        // Duty-cycle pacing when the user limits GPU/compute usage below 100%
         if (gpuLimitPercent < 100 && gpuLimitPercent > 0) {
           const paceDelayMs = Math.round(((100 - gpuLimitPercent) / 100) * 600);
           await new Promise((r) => setTimeout(r, paceDelayMs));
         }
+        const inferDurationMs = Math.round(performance.now() - inferStart);
 
         post({
           type: 'INFERENCE_STAGE',
           id: req.id,
+          phase: 'postprocessing',
           stage: 'Refining edges...',
-          percent: 94,
+          dtype: resolvedDtype,
+          ep: executionProviderUsed,
+          sessionWasCold: wasCold,
         });
 
         const outputName = session.outputNames[0] || 'output_image';
@@ -545,10 +606,26 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           throw new Error('WebGPU produced blank/corrupted fp16 mask; retrying on WASM');
         }
 
-        return { alphaMask, inputSize, backend, dtypeUsed: resolvedDtype };
+        return {
+          alphaMask,
+          inputSize,
+          backend,
+          dtypeUsed: resolvedDtype,
+          wasCold,
+          initDurationMs,
+          inferDurationMs,
+        };
       };
 
-      let output: { alphaMask: Uint8Array; inputSize: number; backend: 'opfs' | 'idb'; dtypeUsed: ModelDtype };
+      let output: {
+        alphaMask: Uint8Array;
+        inputSize: number;
+        backend: 'opfs' | 'idb';
+        dtypeUsed: ModelDtype;
+        wasCold: boolean;
+        initDurationMs: number;
+        inferDurationMs: number;
+      };
       try {
         output = await runWithDtype(requestedDtype, explicitUserChoice);
       } catch (firstErr) {
@@ -591,9 +668,12 @@ self.onmessage = async (event: MessageEvent<WorkerRequest>) => {
           maskWidth: output.inputSize,
           maskHeight: output.inputSize,
           durationMs,
+          initDurationMs: output.initDurationMs,
+          inferDurationMs: output.inferDurationMs,
           backend: output.backend,
           ep: executionProviderUsed,
           dtypeUsed: output.dtypeUsed,
+          sessionWasCold: output.wasCold,
         },
         [output.alphaMask.buffer as ArrayBuffer]
       );

@@ -1,22 +1,34 @@
 import React, { useState } from 'react';
-import { Upload, Link2, ClipboardPaste } from 'lucide-react';
+import { Upload, Link2, ClipboardPaste, ChevronDown } from 'lucide-react';
 import {
   ReactCompareSlider,
   ReactCompareSliderImage,
 } from 'react-compare-slider';
+import type { ModelDtype } from '../lib/modelStorage';
+
+export type ModelChoice = 'auto' | ModelDtype;
 
 interface HeroSectionProps {
   onSelectFile: (file: File) => void;
   onSelectUrl: (url: string) => void;
+  selectedModel: ModelChoice;
+  onSelectModel: (choice: ModelChoice) => void;
+  gpuLimitPercent: number;
+  onChangeGpuLimit: (percent: number) => void;
 }
 
 export const HeroSection: React.FC<HeroSectionProps> = ({
   onSelectFile,
   onSelectUrl,
+  selectedModel,
+  onSelectModel,
+  gpuLimitPercent,
+  onChangeGpuLimit,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const [urlModalOpen, setUrlModalOpen] = useState(false);
   const [customUrl, setCustomUrl] = useState('');
+  const [advancedOpen, setAdvancedOpen] = useState(false);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -94,9 +106,9 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
               </div>
             </div>
 
-            {/* Right Column: Floating White Upload Card */}
+            {/* Right Column: Floating White Upload Card + Subtle Advanced Card */}
             <div className="lg:col-span-6 flex flex-col items-center lg:items-end">
-              <div className="w-full max-w-[440px]">
+              <div className="w-full max-w-[440px] space-y-3">
                 <div
                   onDragOver={handleDragOver}
                   onDragLeave={handleDragLeave}
@@ -144,6 +156,76 @@ export const HeroSection: React.FC<HeroSectionProps> = ({
                       </div>
                     </div>
                   </div>
+                </div>
+
+                {/* Small subtle "Advanced" card below the main upload box */}
+                <div className="bg-white rbg-panel border border-[#e2e6ec] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setAdvancedOpen((prev) => !prev)}
+                    aria-expanded={advancedOpen}
+                    className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-semibold text-[#8692a6] hover:text-[#545f71] transition-colors cursor-pointer"
+                  >
+                    <span>Advanced</span>
+                    <ChevronDown
+                      className={`w-3.5 h-3.5 transition-transform ${
+                        advancedOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+
+                  {advancedOpen && (
+                    <div className="px-4 pb-4 pt-2 border-t border-[#e2e6ec] space-y-4">
+                      {/* Model choice */}
+                      <div className="space-y-1.5">
+                        <span className="block text-xs font-semibold text-[#545f71]">
+                          Model
+                        </span>
+                        <div className="grid grid-cols-3 gap-1.5">
+                          {(
+                            [
+                              { id: 'auto', label: 'Auto' },
+                              { id: 'lite512', label: 'Light' },
+                              { id: 'fp16', label: 'Normal' },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              onClick={() => onSelectModel(opt.id)}
+                              className={`py-1.5 px-2.5 rounded-lg text-xs font-semibold border transition-colors ${
+                                selectedModel === opt.id
+                                  ? 'bg-[#e7f1ff] border-[#0d6efd] text-[#0b5ed7]'
+                                  : 'bg-[#f5f6f8] border-[#e2e6ec] text-[#545f71] hover:text-[#2b3240]'
+                              }`}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* GPU Usage Limit slider */}
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-xs font-semibold text-[#545f71]">
+                          <label htmlFor="hero-gpu-limit-slider">GPU Usage Limit</label>
+                          <span className="tabular-nums font-bold text-[#2b3240]">
+                            {gpuLimitPercent}%
+                          </span>
+                        </div>
+                        <input
+                          id="hero-gpu-limit-slider"
+                          type="range"
+                          min={0}
+                          max={100}
+                          step={5}
+                          value={gpuLimitPercent}
+                          onChange={(e) => onChangeGpuLimit(Number(e.target.value))}
+                          className="range range-primary range-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

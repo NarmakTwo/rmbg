@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, useCallback } from 'react';
 import type { ModelDtype, DownloadProgress, StorageBackend } from './modelStorage';
-import type { WorkerRequest, WorkerResponse } from '../workers/birefnet.worker';
+import type { WorkerRequest, WorkerResponse, InferencePhase } from '../workers/birefnet.worker';
 
 export interface BiRefNetState {
   dtype: ModelDtype;
+  tier: 'high' | 'low';
   cached: boolean;
   backend: StorageBackend;
   sizeBytes: number;
@@ -13,9 +14,10 @@ export interface BiRefNetState {
   isDownloading: boolean;
   downloadProgress: DownloadProgress | null;
   isProcessing: boolean;
+  processingPhase: InferencePhase;
   processingStage: string;
   processingPercent: number;
-  etaSeconds: number | null;
+  etaLabel: string;
   elapsedSeconds: number;
   error: string | null;
 }
@@ -28,6 +30,86 @@ export interface SegmentationOutput {
   backend: 'opfs' | 'idb';
   ep: 'webgpu' | 'wasm';
   dtypeUsed: ModelDtype;
+}
+
+interface TimingStats {
+  initSec: number;
+  inferSec: number;
+  samples: number;
+}
+
+const TIMING_STORAGE_KEY = 'removebg_perf_calibration_v1';
+
+function readTimingStore(): Record<string, TimingStats> {
+  try {
+    const raw = window.localStorage.getItem(TIMING_STORAGE_KEY);
+    if (raw) return JSON.parse(raw) as Record<string, TimingStats>;
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function saveTimingSample(
+  dtype: ModelDtype,
+  ep: 'webgpu' | 'wasm',
+  initDurationMs: number,
+  inferDurationMs: number,
+  wasCold: boolean
+) {
+  try {
+    const key = `${dtype}_${ep}`;
+    const store = readTimingStore();
+    const prev = store[key];
+    const inferSec = Math.max(0.5, inferDurationMs / 1000);
+    const initSec = wasCold ? Math.max(0.5, initDurationMs / 1000) : prev?.initSec ?? 8;
+
+    if (!prev) {
+      store[key] = { initSec, inferSec, samples: 1 };
+    } else {
+      // Exponential moving average so the device learns its exact speed quickly
+      const alpha = 0.55;
+      store[key] = {
+        initSec: wasCold ? prev.initSec * (1 - alpha) + initSec * alpha : prev.initSec,
+        inferSec: prev.inferSec * (1 - alpha) + inferSec * alpha,
+        samples: prev.samples + 1,
+      };
+    }
+    window.localStorage.setItem(TIMING_STORAGE_KEY, JSON.stringify(store));
+  } catch {
+    // ignore
+  }
+}
+
+/**
+ * Hardware-aware prior estimates (in seconds) before the first local timing is measured.
+ * Deliberately realistic rather than optimistic so the bar never races to 90% and stalls!
+ */
+function getCalibratedEstimate(dtype: ModelDtype, ep: 'webgpu' | 'wasm'): TimingStats {
+  const store = readTimingStore();
+  const key = `${dtype}_${ep}`;
+  if (store[key]) return store[key];
+
+  const nav = typeof navigator !== 'undefined' ? (navigator as Navigator & { deviceMemory?: number }) : null;
+  const ua = nav?.userAgent || '';
+  const cores = nav?.hardwareConcurrency || 4;
+  const mem = typeof nav?.deviceMemory === 'number' ? nav.deviceMemory : 8;
+  const isChromeOS = /\bCrOS\b/i.test(ua);
+  const slowFactor = isChromeOS ? 1.8 : cores <= 4 || mem <= 4 ? 1.5 : 1.0;
+
+  if (dtype === 'fp16' && ep === 'webgpu') {
+    return { initSec: 12 * slowFactor, inferSec: 6 * slowFactor, samples: 0 };
+  }
+  // lite512 on WASM CPU
+  return { initSec: 8 * slowFactor, inferSec: 18 * slowFactor, samples: 0 };
+}
+
+function formatRemaining(seconds: number): string {
+  if (seconds <= 1) return '~1s remaining';
+  if (seconds < 60) return `~${Math.round(seconds)}s remaining`;
+  const mins = Math.floor(seconds / 60);
+  const secs = Math.round(seconds % 60);
+  return secs > 0 ? `~${mins}m ${secs}s remaining` : `~${mins}m remaining`;
 }
 
 export function useBiRefNet() {
@@ -44,6 +126,7 @@ export function useBiRefNet() {
 
   const [state, setState] = useState<BiRefNetState>({
     dtype: 'lite512',
+    tier: 'low',
     cached: false,
     backend: 'none',
     sizeBytes: 0,
@@ -53,16 +136,32 @@ export function useBiRefNet() {
     isDownloading: false,
     downloadProgress: null,
     isProcessing: false,
+    processingPhase: 'downloading',
     processingStage: '',
     processingPercent: 0,
-    etaSeconds: null,
+    etaLabel: '',
     elapsedSeconds: 0,
     error: null,
   });
 
+  // Per-phase real timing trackers (refs so the 200ms ticker always has exact timestamps)
+  const jobStartRef = useRef<number>(0);
+  const phaseStartRef = useRef<number>(0);
   const downloadStartRef = useRef<number | null>(null);
-  const inferenceStartRef = useRef<number | null>(null);
-  const lastDurationMsRef = useRef<number | null>(null);
+  const downloadSpeedBpsRef = useRef<number | null>(null);
+  const activePhaseRef = useRef<{
+    phase: InferencePhase;
+    dtype: ModelDtype;
+    ep: 'webgpu' | 'wasm';
+    sessionWasCold: boolean;
+    neededDownload: boolean;
+  }>({
+    phase: 'downloading',
+    dtype: 'lite512',
+    ep: 'wasm',
+    sessionWasCold: true,
+    neededDownload: false,
+  });
 
   useEffect(() => {
     const worker = new Worker(new URL('../workers/birefnet.worker.ts', import.meta.url), {
@@ -77,6 +176,7 @@ export function useBiRefNet() {
         setState((prev) => ({
           ...prev,
           dtype: msg.dtype,
+          tier: msg.tier,
           cached: msg.cached,
           backend: msg.backend,
           sizeBytes: msg.sizeBytes,
@@ -87,25 +187,16 @@ export function useBiRefNet() {
       } else if (msg.type === 'DOWNLOAD_PROGRESS') {
         const now = performance.now();
         if (msg.progress.stage === 'downloading') {
+          activePhaseRef.current.neededDownload = true;
           if (!downloadStartRef.current) {
             downloadStartRef.current = now;
           }
+          const dlElapsed = (now - downloadStartRef.current) / 1000;
+          if (dlElapsed > 0.35 && msg.progress.loadedBytes > 0) {
+            downloadSpeedBpsRef.current = msg.progress.loadedBytes / dlElapsed;
+          }
         } else if (msg.progress.stage === 'ready' || msg.progress.stage === 'error') {
           downloadStartRef.current = null;
-        }
-
-        let dlEta: number | null = null;
-        if (
-          downloadStartRef.current &&
-          msg.progress.loadedBytes > 0 &&
-          msg.progress.totalBytes > msg.progress.loadedBytes
-        ) {
-          const elapsedSec = (now - downloadStartRef.current) / 1000;
-          if (elapsedSec > 0.4) {
-            const bytesPerSec = msg.progress.loadedBytes / elapsedSec;
-            const remainingBytes = msg.progress.totalBytes - msg.progress.loadedBytes;
-            dlEta = Math.max(1, Math.ceil(remainingBytes / bytesPerSec));
-          }
         }
 
         setState((prev) => ({
@@ -113,34 +204,51 @@ export function useBiRefNet() {
           isDownloading: msg.progress.stage !== 'ready' && msg.progress.stage !== 'error',
           downloadProgress: msg.progress,
           backend: msg.progress.backend !== 'none' ? msg.progress.backend : prev.backend,
-          etaSeconds: prev.isProcessing ? (dlEta ?? prev.etaSeconds) : dlEta,
+          processingStage:
+            prev.isProcessing && msg.progress.stage === 'downloading'
+              ? `Downloading model (${msg.progress.percent}%)...`
+              : prev.processingStage,
         }));
       } else if (msg.type === 'MODEL_READY') {
         downloadStartRef.current = null;
         setState((prev) => ({
           ...prev,
           dtype: msg.dtype,
+          tier: msg.tier,
           cached: true,
           backend: msg.backend,
           sizeBytes: msg.sizeBytes,
-          sessionLoaded: true,
           ep: msg.ep,
           isDownloading: false,
           error: null,
         }));
       } else if (msg.type === 'INFERENCE_STAGE') {
-        if (!inferenceStartRef.current || msg.percent <= 10) {
-          inferenceStartRef.current = performance.now();
-        }
+        const now = performance.now();
+        phaseStartRef.current = now;
+        activePhaseRef.current = {
+          ...activePhaseRef.current,
+          phase: msg.phase,
+          dtype: msg.dtype,
+          ep: msg.ep,
+          sessionWasCold: msg.sessionWasCold,
+        };
+
         setState((prev) => ({
           ...prev,
           isProcessing: true,
+          processingPhase: msg.phase,
           processingStage: msg.stage,
-          processingPercent: Math.max(prev.processingPercent, msg.percent),
+          ep: msg.ep,
         }));
       } else if (msg.type === 'INFERENCE_RESULT') {
-        inferenceStartRef.current = null;
-        lastDurationMsRef.current = msg.durationMs;
+        saveTimingSample(
+          msg.dtypeUsed,
+          msg.ep,
+          msg.initDurationMs,
+          msg.inferDurationMs,
+          msg.sessionWasCold
+        );
+
         setState((prev) => ({
           ...prev,
           dtype: msg.dtypeUsed,
@@ -150,9 +258,10 @@ export function useBiRefNet() {
           ep: msg.ep,
           isDownloading: false,
           isProcessing: false,
+          processingPhase: 'postprocessing',
           processingStage: 'Done',
           processingPercent: 100,
-          etaSeconds: 0,
+          etaLabel: '',
           error: null,
         }));
 
@@ -174,6 +283,7 @@ export function useBiRefNet() {
           ...prev,
           isDownloading: false,
           isProcessing: false,
+          etaLabel: '',
           error: msg.message,
         }));
 
@@ -187,8 +297,6 @@ export function useBiRefNet() {
       }
     };
 
-    // Auto-detect hardware tier in the worker and silently pre-cache the matching model to OPFS/IDB
-    // (streams to disk without allocating RAM/VRAM until the user uploads an image).
     const initMsg: WorkerRequest = { type: 'PRECACHE_MODEL' };
     worker.postMessage(initMsg);
 
@@ -198,47 +306,98 @@ export function useBiRefNet() {
     };
   }, []);
 
-  // Smooth progress & live ETA ticker while processing an image
+  // Calibrated, phase-weighted progress & honest ETA ticker
   useEffect(() => {
     if (!state.isProcessing) return;
 
     const interval = window.setInterval(() => {
       setState((prev) => {
         if (!prev.isProcessing) return prev;
-        const now = performance.now();
-        const start = inferenceStartRef.current || now;
-        const elapsedSec = Math.max(0, (now - start) / 1000);
 
-        if (prev.isDownloading && prev.downloadProgress) {
-          // Map download 0..100% into overall 5..30% if still downloading when user uploads
-          const mappedPct = Math.min(30, Math.max(5, Math.round(5 + prev.downloadProgress.percent * 0.25)));
-          return {
-            ...prev,
-            processingPercent: Math.max(prev.processingPercent, mappedPct),
-            elapsedSeconds: Number(elapsedSec.toFixed(1)),
-          };
+        const now = performance.now();
+        const totalElapsedSec = Math.max(0, (now - jobStartRef.current) / 1000);
+        const phaseElapsedSec = Math.max(0, (now - phaseStartRef.current) / 1000);
+        const { phase, dtype, ep, sessionWasCold, neededDownload } = activePhaseRef.current;
+
+        const est = getCalibratedEstimate(dtype, ep);
+        const initEstSec = sessionWasCold ? est.initSec : 0;
+        const inferEstSec = est.inferSec;
+
+        // Allocate clean, honest progress bands per active phase
+        const dlSpan = neededDownload ? 30 : 0;
+        const initSpan = sessionWasCold ? (neededDownload ? 20 : 30) : 0;
+        const inferStart = dlSpan + initSpan;
+        const inferSpan = 95 - inferStart;
+
+        let targetPct = prev.processingPercent;
+        let etaLabel = prev.etaLabel;
+
+        if (phase === 'downloading') {
+          if (prev.isDownloading && prev.downloadProgress) {
+            const dlFrac = prev.downloadProgress.percent / 100;
+            targetPct = Math.round(dlFrac * (dlSpan || 30));
+            const remainingBytes = Math.max(
+              0,
+              prev.downloadProgress.totalBytes - prev.downloadProgress.loadedBytes
+            );
+            const bps = downloadSpeedBpsRef.current;
+            if (bps && bps > 0) {
+              const dlRemSec = remainingBytes / bps;
+              etaLabel = formatRemaining(dlRemSec + initEstSec + inferEstSec);
+            } else {
+              etaLabel = 'Estimating...';
+            }
+          } else {
+            targetPct = Math.min(8, Math.max(2, Math.round(totalElapsedSec * 3)));
+            etaLabel = formatRemaining(initEstSec + inferEstSec);
+          }
+        } else if (phase === 'initializing') {
+          // Linear up to 80% of init band, then gently approaches 95% of init band
+          const linearFrac = phaseElapsedSec / Math.max(1, initEstSec);
+          const boundedFrac =
+            linearFrac <= 0.8
+              ? linearFrac
+              : 0.8 + 0.16 * (1 - Math.exp(-(linearFrac - 0.8) * 1.4));
+          targetPct = Math.round(dlSpan + boundedFrac * initSpan);
+
+          if (phaseElapsedSec <= initEstSec) {
+            etaLabel = formatRemaining(initEstSec - phaseElapsedSec + inferEstSec);
+          } else {
+            etaLabel = `Still starting engine... (${formatRemaining(inferEstSec)} after)`;
+          }
+        } else if (phase === 'preprocessing') {
+          targetPct = Math.max(prev.processingPercent, inferStart + 2);
+          etaLabel = formatRemaining(inferEstSec);
+        } else if (phase === 'inferencing') {
+          // Linear progression across expected inference time up to 82% of the inference band,
+          // then smooth logarithmic tail that never falsely slams into 96% early!
+          const ratio = phaseElapsedSec / Math.max(1.5, inferEstSec);
+          const frac =
+            ratio <= 0.82
+              ? ratio
+              : 0.82 + 0.14 * (1 - Math.exp(-(ratio - 0.82) * 0.9));
+          targetPct = Math.min(95, Math.round(inferStart + frac * inferSpan));
+
+          if (phaseElapsedSec < inferEstSec * 0.95) {
+            etaLabel = formatRemaining(inferEstSec - phaseElapsedSec);
+          } else if (phaseElapsedSec < inferEstSec * 1.5) {
+            etaLabel = 'Almost done...';
+          } else {
+            etaLabel = 'Taking longer than usual...';
+          }
+        } else if (phase === 'postprocessing') {
+          targetPct = 97;
+          etaLabel = 'Finishing up...';
         }
 
-        // Estimate expected total inference duration based on previous run or cold vs warm session
-        const expectedTotalSec = lastDurationMsRef.current
-          ? Math.max(2.5, lastDurationMsRef.current / 1000)
-          : prev.sessionLoaded
-            ? 8
-            : 24;
-
-        // Smooth asymptotic curve from current stage (32%) up to 96%
-        const ratio = elapsedSec / expectedTotalSec;
-        const curved = 1 - Math.exp(-2.2 * ratio);
-        const simulatedPct = Math.min(96, Math.round(28 + curved * 68));
-        const nextPct = Math.max(prev.processingPercent, simulatedPct);
-
-        const remainingSec = Math.max(1, Math.ceil(Math.max(expectedTotalSec - elapsedSec, (100 - nextPct) * 0.22)));
+        // Never move the progress bar backward
+        const nextPct = Math.min(98, Math.max(prev.processingPercent, targetPct));
 
         return {
           ...prev,
           processingPercent: nextPct,
-          etaSeconds: remainingSec,
-          elapsedSeconds: Number(elapsedSec.toFixed(1)),
+          etaLabel,
+          elapsedSeconds: Number(totalElapsedSec.toFixed(1)),
         };
       });
     }, 200);
@@ -293,9 +452,6 @@ export function useBiRefNet() {
       const width = imageElement.naturalWidth || imageElement.width;
       const height = imageElement.naturalHeight || imageElement.height;
 
-      // Downscale huge photos (e.g. 4000x3000 phone shots) to <= 1024px before sending to the worker
-      // so we don't clone 48 MB of raw RGBA pixels across threads on low-RAM laptops.
-      // (Full original resolution is still preserved on the main canvas for HD download!)
       const maxWorkerDim = 1024;
       const scale = Math.min(1, maxWorkerDim / Math.max(width, height));
       const sendW = Math.max(1, Math.round(width * scale));
@@ -313,18 +469,29 @@ export function useBiRefNet() {
       const rgbaBuffer = imageData.data.buffer.slice(0);
 
       const id = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      inferenceStartRef.current = performance.now();
+      const now = performance.now();
+      jobStartRef.current = now;
+      phaseStartRef.current = now;
+      downloadSpeedBpsRef.current = null;
+      activePhaseRef.current = {
+        phase: 'downloading',
+        dtype: options?.dtype || state.dtype,
+        ep: state.ep,
+        sessionWasCold: !state.sessionLoaded || (options?.dtype !== undefined && options.dtype !== state.dtype),
+        neededDownload: false,
+      };
+
+      const est = getCalibratedEstimate(activePhaseRef.current.dtype, state.ep);
+      const initialEtaSec =
+        (activePhaseRef.current.sessionWasCold ? est.initSec : 0) + est.inferSec;
 
       setState((prev) => ({
         ...prev,
         isProcessing: true,
-        processingStage: 'Preparing image...',
-        processingPercent: 5,
-        etaSeconds: lastDurationMsRef.current
-          ? Math.max(2, Math.ceil(lastDurationMsRef.current / 1000))
-          : prev.sessionLoaded
-            ? 8
-            : 18,
+        processingPhase: 'downloading',
+        processingStage: 'Loading model...',
+        processingPercent: 2,
+        etaLabel: formatRemaining(initialEtaSec),
         elapsedSeconds: 0,
         error: null,
       }));
@@ -343,7 +510,7 @@ export function useBiRefNet() {
         worker.postMessage(req, [rgbaBuffer]);
       });
     },
-    []
+    [state.dtype, state.ep, state.sessionLoaded]
   );
 
   return {
